@@ -6,16 +6,17 @@
 pub mod config;
 pub mod downloader;
 pub mod error;
+pub mod java_runtime;
 pub mod launcher;
 pub mod manifest;
 
 use std::collections::HashSet;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub use config::{LauncherConfig, LauncherPaths};
 pub use error::{LauncherError, Result};
-pub use launcher::{LaunchOptions, LaunchPlan};
+pub use launcher::{JavaChoice, LaunchOptions, LaunchPlan};
 pub use manifest::Platform;
 
 use downloader::{BatchReport, DownloadTask, Downloader};
@@ -150,6 +151,12 @@ pub fn sync_with_progress(
     let asset_report = downloader.ensure_batch(&asset_tasks, "assets")?;
     report.merge(asset_report);
 
+    // Old versions read named asset files, not the objects folder.
+    if asset_index_file.virtual_assets || asset_index_file.map_to_resources {
+        progress(&format!("{version_id}: asset names"));
+        materialize_virtual_assets(paths, &asset_index.id, &asset_index_file)?;
+    }
+
     // Extract native jars that were downloaded.
     let native_files: Vec<&ResolvedLibrary> =
         libraries.iter().filter(|library| library.native).collect();
@@ -165,7 +172,141 @@ pub fn sync_with_progress(
         }
     }
 
+    // A playable cache needs a Java that fits the version. Fetch one into the
+    // cache when this machine has none, so the first launch needs no manual
+    // Java install. `launch` only reads the cached copy.
+    if let Some(required) = details.java_version.as_ref().map(|java| java.major_version) {
+        let configured = paths
+            .load_config()
+            .map(|config| config.java_path)
+            .unwrap_or_else(|_| "java".to_string());
+        if choose_java(paths, &configured, Some(required)).found != Some(required) {
+            progress(&format!("{version_id}: Java {required} runtime"));
+            match java_runtime::ensure_java_runtime(paths, required, progress) {
+                Ok(java) => progress(&format!("{version_id}: Java {required} at {java}")),
+                Err(err) => report.failures.push(format!(
+                    "Java {required}: {err}; install a Java {required} by hand or run sync again"
+                )),
+            }
+        }
+    }
+
     Ok(report)
+}
+
+/// Pick the java for a version: the configured one, another local one, or the
+/// copy in the cache that `sync` downloaded.
+pub fn choose_java(paths: &LauncherPaths, configured: &str, required: Option<u32>) -> JavaChoice {
+    let choice = launcher::select_java(configured, required);
+    let Some(required) = required else {
+        return choice;
+    };
+    if choice.found == Some(required) {
+        return choice;
+    }
+    if let Some(cached) = java_runtime::cached_java(paths, required) {
+        if launcher::java_major_version(&cached) == Some(required) {
+            return JavaChoice {
+                java: cached,
+                found: Some(required),
+                required: Some(required),
+            };
+        }
+    }
+    choice
+}
+
+/// What one `remove` call deleted.
+#[derive(Debug, Clone, Default)]
+pub struct RemoveReport {
+    pub version: String,
+    pub files: usize,
+    pub dirs: usize,
+    pub freed_bytes: u64,
+}
+
+/// Version ids are folder names: letters, digits and `.`, `_`, `-`, `+` only.
+pub fn is_valid_version_id(id: &str) -> bool {
+    !id.is_empty()
+        && !id.starts_with('.')
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+'))
+}
+
+/// Delete one cached version folder and its natives. Libraries and asset
+/// objects stay, because other versions can use the same files.
+pub fn remove_version(paths: &LauncherPaths, version_id: &str) -> Result<RemoveReport> {
+    let id = version_id.trim();
+    if !is_valid_version_id(id) {
+        return Err(LauncherError::InvalidVersionId(id.to_string()));
+    }
+    let dir = paths.version_dir(id);
+    if !dir.is_dir() {
+        return Err(LauncherError::VersionNotCached(id.to_string()));
+    }
+
+    let (files, dirs, freed_bytes) = dir_size(&dir)?;
+    fs::remove_dir_all(&dir)?;
+    Ok(RemoveReport {
+        version: id.to_string(),
+        files,
+        dirs,
+        freed_bytes,
+    })
+}
+
+/// Copy the objects of an old `virtual` asset index to named files, so the
+/// client can read paths such as `icons/icon_16x16.png`. Reads local files
+/// only and skips files that are already there.
+pub fn materialize_virtual_assets(
+    paths: &LauncherPaths,
+    asset_index_id: &str,
+    index: &AssetIndexFile,
+) -> Result<usize> {
+    if !index.virtual_assets && !index.map_to_resources {
+        return Ok(0);
+    }
+    let target_root = paths.assets_virtual_dir(asset_index_id);
+    let mut written = 0usize;
+    for (name, object) in &index.objects {
+        let source = paths.asset_object(&object.hash);
+        if !source.is_file() {
+            continue;
+        }
+        let target = target_root.join(name);
+        if target.is_file() {
+            continue;
+        }
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::copy(&source, &target)?;
+        written += 1;
+    }
+    Ok(written)
+}
+
+fn dir_size(dir: &Path) -> Result<(usize, usize, u64)> {
+    let mut files = 0usize;
+    let mut dirs = 0usize;
+    let mut bytes = 0u64;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        for entry in fs::read_dir(&current)? {
+            let entry = entry?;
+            let path = entry.path();
+            let metadata = entry.metadata()?;
+            if metadata.is_dir() {
+                dirs += 1;
+                stack.push(path);
+            } else {
+                files += 1;
+                bytes += metadata.len();
+            }
+        }
+    }
+    Ok((files, dirs, bytes))
 }
 
 /// One cached version, as shown by `list`.
@@ -268,6 +409,7 @@ pub fn build_launch_plan(paths: &LauncherPaths, request: &LaunchRequest) -> Resu
     let details: VersionDetails = serde_json::from_slice(&fs::read(&version_json)?)?;
     let platform = Platform::current();
     ensure_natives(paths, &details, &platform)?;
+    ensure_virtual_assets(paths, &details.asset_index.id)?;
 
     let options = LaunchOptions {
         username: request.username.clone(),
@@ -277,6 +419,17 @@ pub fn build_launch_plan(paths: &LauncherPaths, request: &LaunchRequest) -> Resu
         game_dir: request.game_dir.clone(),
     };
     launcher::build_plan(&details, &platform, paths, &options)
+}
+
+/// Copy named asset files for an old `virtual` index when they are missing.
+/// This reads local files only.
+pub fn ensure_virtual_assets(paths: &LauncherPaths, asset_index_id: &str) -> Result<usize> {
+    let index_path = paths.asset_index(asset_index_id);
+    if !index_path.is_file() {
+        return Ok(0);
+    }
+    let index: AssetIndexFile = serde_json::from_slice(&fs::read(index_path)?)?;
+    materialize_virtual_assets(paths, asset_index_id, &index)
 }
 
 /// Extract native jars from the cache when the natives directory is missing.
@@ -309,4 +462,59 @@ pub fn ensure_natives(
 pub fn launch(paths: &LauncherPaths, request: &LaunchRequest) -> Result<i32> {
     let plan = build_launch_plan(paths, request)?;
     plan.run()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_paths(tag: &str) -> LauncherPaths {
+        let dir = std::env::temp_dir().join(format!("mc-offline-lib-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        LauncherPaths::new(dir)
+    }
+
+    #[test]
+    fn version_ids_must_stay_inside_the_versions_folder() {
+        for good in [
+            "1.21.4",
+            "1.20.1",
+            "1.21.4-pre1",
+            "24w14a",
+            "old_beta_1.7.3",
+        ] {
+            assert!(is_valid_version_id(good), "{good} should be valid");
+        }
+        for bad in ["", "..", ".", "../1.21.4", "a/b", "a\\b", "/etc", ".hidden"] {
+            assert!(!is_valid_version_id(bad), "{bad} should be invalid");
+        }
+    }
+
+    #[test]
+    fn remove_version_deletes_only_the_version_folder() {
+        let paths = temp_paths("remove");
+        paths.ensure().unwrap();
+        fs::create_dir_all(paths.natives_dir("1.20.1")).unwrap();
+        fs::write(paths.version_json("1.20.1"), b"{}").unwrap();
+        fs::write(paths.version_jar("1.20.1"), b"jar").unwrap();
+        fs::write(paths.natives_dir("1.20.1").join("lib.so"), b"so").unwrap();
+        let shared = paths.libraries_dir().join("lib.jar");
+        fs::write(&shared, b"shared").unwrap();
+
+        let report = remove_version(&paths, "1.20.1").unwrap();
+        assert_eq!(report.version, "1.20.1");
+        assert_eq!(report.files, 3);
+        // The three files hold 2 + 3 + 2 bytes.
+        assert!(report.freed_bytes >= 7);
+        assert!(!paths.version_dir("1.20.1").exists());
+        assert!(shared.is_file(), "shared libraries must stay");
+        assert!(paths.versions_dir().is_dir());
+
+        let again = remove_version(&paths, "1.20.1");
+        assert!(matches!(again, Err(LauncherError::VersionNotCached(_))));
+        let escaped = remove_version(&paths, "../config.toml");
+        assert!(matches!(escaped, Err(LauncherError::InvalidVersionId(_))));
+        let _ = fs::remove_dir_all(paths.data_dir());
+    }
 }

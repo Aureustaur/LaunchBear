@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 use mc_offline_launcher::config::{LauncherConfig, LauncherPaths};
 use mc_offline_launcher::{
-    CachedVersion, LaunchRequest, RemoteVersion, build_launch_plan, list_cached,
-    remote_version_list, sync_with_progress,
+    CachedVersion, LaunchRequest, RemoteVersion, build_launch_plan, choose_java, list_cached,
+    remote_version_list, remove_version, sync_with_progress,
 };
 
 /// The logo is compiled into the binary, so the window needs no extra file.
@@ -81,6 +81,8 @@ struct GuiApp {
     install_busy: bool,
     install_status: String,
     install_rx: Option<Receiver<InstallEvent>>,
+    remove_confirm: Option<String>,
+    info: Option<String>,
 }
 
 /// Dropdown text for one cached version.
@@ -141,6 +143,8 @@ impl GuiApp {
             install_busy: false,
             install_status: String::new(),
             install_rx: None,
+            remove_confirm: None,
+            info: None,
         };
         app.refresh_versions();
         app.load_remote();
@@ -211,7 +215,7 @@ impl GuiApp {
             Some((server_ip.clone(), port))
         };
 
-        let request = LaunchRequest {
+        let mut request = LaunchRequest {
             version: version.clone(),
             username: username.clone(),
             java: self.config.java_path.clone(),
@@ -220,27 +224,51 @@ impl GuiApp {
             game_dir: self.paths.data_dir().join("game"),
         };
 
-        match build_launch_plan(&self.paths, &request) {
-            Ok(plan) => {
-                self.config.username = username;
-                self.config.server_ip = if server_ip.is_empty() {
-                    None
-                } else {
-                    Some(server_ip)
-                };
-                self.config.server_port = port;
-                self.config.default_version = Some(version);
-                let _ = self.paths.save_config(&self.config);
-
-                let (sender, receiver) = channel();
-                std::thread::spawn(move || {
-                    let _ = sender.send(plan.run().map_err(|err| err.to_string()));
-                });
-                self.game = Some(receiver);
-                self.status = Status::Running;
+        let mut plan = match build_launch_plan(&self.paths, &request) {
+            Ok(plan) => plan,
+            Err(err) => {
+                self.status = Status::Failed(err.to_string());
+                return;
             }
-            Err(err) => self.status = Status::Failed(err.to_string()),
+        };
+
+        // Use a local java of the right major version when the configured one
+        // does not match, for example Java 17 for 1.20.1 with Java 27 set.
+        if let Some(required) = plan.expected_java_major {
+            let choice = choose_java(&self.paths, &request.java, Some(required));
+            if choice.java != request.java {
+                request.java = choice.java.clone();
+                match build_launch_plan(&self.paths, &request) {
+                    Ok(next) => plan = next,
+                    Err(err) => {
+                        self.status = Status::Failed(err.to_string());
+                        return;
+                    }
+                }
+                self.info = Some(format!("Using Java {required} from {}", choice.java));
+            } else if let Some(note) = choice.note() {
+                self.info = Some(format!(
+                    "{note}. Run an install again while online to fetch one."
+                ));
+            }
         }
+
+        self.config.username = username;
+        self.config.server_ip = if server_ip.is_empty() {
+            None
+        } else {
+            Some(server_ip)
+        };
+        self.config.server_port = port;
+        self.config.default_version = Some(version);
+        let _ = self.paths.save_config(&self.config);
+
+        let (sender, receiver) = channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(plan.run().map_err(|err| err.to_string()));
+        });
+        self.game = Some(receiver);
+        self.status = Status::Running;
     }
 
     fn poll_game(&mut self) {
@@ -469,6 +497,70 @@ impl GuiApp {
                 ui.end_row();
             });
 
+        ui.add_space(6.0);
+        let selected = self.selected_version.clone();
+        let confirm = selected
+            .as_ref()
+            .is_some_and(|id| self.remove_confirm.as_deref() == Some(id.as_str()));
+        let mut remove_requested = false;
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(selected.is_some(), egui::Button::new("Save as default"))
+                .on_hover_text("Write this version to config.toml")
+                .clicked()
+            {
+                if let Some(id) = selected.clone() {
+                    self.config.default_version = Some(id.clone());
+                    match self.paths.save_config(&self.config) {
+                        Ok(()) => self.info = Some(format!("{id} is the default version now.")),
+                        Err(err) => self.status = Status::Failed(err.to_string()),
+                    }
+                }
+            }
+            let text = match (&selected, confirm) {
+                (Some(id), true) => format!("Remove {id}? Click again"),
+                _ => "Remove version".to_string(),
+            };
+            if ui
+                .add_enabled(selected.is_some(), egui::Button::new(text))
+                .on_hover_text("Delete this version; shared libraries and assets stay")
+                .clicked()
+            {
+                remove_requested = true;
+            }
+        });
+        if remove_requested {
+            match (selected.clone(), confirm) {
+                (Some(id), false) => {
+                    self.remove_confirm = Some(id);
+                    self.info = Some("Click the button again to delete this version.".to_string());
+                }
+                (Some(id), true) => {
+                    self.remove_confirm = None;
+                    match remove_version(&self.paths, &id) {
+                        Ok(report) => {
+                            self.info = Some(format!(
+                                "Removed {}: {} file(s), {} freed.",
+                                report.version,
+                                report.files,
+                                human_size(report.freed_bytes)
+                            ));
+                            if self.config.default_version.as_deref() == Some(id.as_str()) {
+                                self.config.default_version = None;
+                                let _ = self.paths.save_config(&self.config);
+                            }
+                        }
+                        Err(err) => self.status = Status::Failed(err.to_string()),
+                    }
+                    self.refresh_versions();
+                }
+                _ => {}
+            }
+        }
+        if let Some(text) = &self.info {
+            ui.label(egui::RichText::new(text).color(egui::Color32::from_rgb(130, 190, 130)));
+        }
+
         if self.versions.is_empty() {
             ui.add_space(6.0);
             ui.label("No cached version yet. Open the Install tab and add one.");
@@ -594,6 +686,17 @@ impl GuiApp {
         } else if !self.install_status.is_empty() {
             ui.label(&self.install_status);
         }
+    }
+}
+
+fn human_size(bytes: u64) -> String {
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = MIB * 1024.0;
+    let value = bytes as f64;
+    if value >= GIB {
+        format!("{:.2} GiB", value / GIB)
+    } else {
+        format!("{:.1} MiB", value / MIB)
     }
 }
 

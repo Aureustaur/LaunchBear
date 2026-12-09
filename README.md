@@ -1,0 +1,103 @@
+# mc-offline-launcher
+
+An offline-first launcher for Minecraft: Java Edition.
+
+Run `sync` once while online. It downloads the game, its libraries and its
+assets into one folder. After that, `launch` starts the game with no network
+request at all. A small window called **LaunchBear** does the same with clicks.
+
+## Requirements
+
+- Rust 1.85 or newer to build.
+- A Java runtime is not needed by hand. `sync` looks for a fitting Java in
+  `$JAVA_HOME`, `/usr/lib/jvm` and `/opt`. When none fits, it downloads a
+  Temurin JDK into the cache and `launch` uses that copy, so a fresh machine
+  works with no manual install.
+
+## Build and install
+
+```sh
+cargo build --release
+install -d ~/.local/bin
+ln -sf "$PWD/target/release/mc-offline" ~/.local/bin/mc-offline
+ln -sf "$PWD/target/release/mc-offline-gui" ~/.local/bin/mc-offline-gui
+```
+
+The links point at `target/release`, so a new build is used at once.
+
+## Commands
+
+```sh
+mc-offline versions                 # what Mojang offers, with an installed marker
+mc-offline versions --limit 10      # only the 10 newest releases
+mc-offline versions --snapshots     # snapshots and old builds too
+mc-offline sync --version 1.21.4    # download it (needs internet)
+mc-offline list                     # what is in the cache
+mc-offline launch                   # start the default version, offline
+mc-offline launch --version 1.20.1 --username Steve
+mc-offline launch --server 192.168.1.50 --port 25565
+mc-offline launch --dry-run         # print the java command, start nothing
+mc-offline remove --version 1.20.1  # free disk space
+mc-offline java --version 17        # fetch a Java runtime into the cache
+mc-offline remove --partial         # drop half-finished downloads
+mc-offline config --username Steve --default-version 1.21.4
+mc-offline versions | grep partial  # find half downloads
+```
+
+The cache is `~/.local/share/mc-offline-launcher` on Linux. Set
+`--data-dir <DIR>` or `$MC_OFFLINE_DATA_DIR` to use another folder.
+
+## Window
+
+Start it with `mc-offline-gui` or from the menu entry.
+
+- **Play** tab: user name, version, server address and port, and the
+  **Play Offline** button. **Save as default** keeps the version in
+  `config.toml`. **Remove version** deletes the selected version after a second
+  click.
+- **Install versions** tab: the Mojang list with a date and an installed
+  marker. Check the versions you want and press **Install**.
+
+## Old versions
+
+Versions 1.5 and older, and all alpha and beta builds, use a different start
+line: the player name and the session id come first, without a flag. The
+launcher does that for you. These versions also need their asset files by name,
+so `sync` copies them to `assets/virtual/<index>/` and `launch` points the game
+at that folder.
+
+They need Java 8. `sync` fetches a Java 8 into the cache when the machine has
+none, so nothing must be installed by hand.
+
+## Cache layout
+
+```
+<data-dir>/
+  config.toml            username, java, default version, server, RAM
+  versions/<id>/         version JSON, client jar, natives/
+  libraries/             shared by all versions
+  assets/indexes/        asset index files
+  assets/objects/        asset objects, named by SHA1
+  assets/virtual/<id>/   named copy for old versions
+  game/                  the world, options and saves
+  java/<major>/          Java runtimes that sync fetched
+```
+
+`remove` deletes only `versions/<id>`. Libraries and assets stay, because other
+versions can use the same files.
+
+## How it stays offline
+
+`sync` is the only part that uses the network. It checks every file against its
+SHA1 and skips what is already right, so a second run downloads nothing. It
+also fetches a Java runtime when no local one fits. `launch` uses only files
+from the cache.
+`launch` reads local files only, uses the offline UUID that Mojang defines
+(`MD5("OfflinePlayer:<name>")`), and starts java with the classpath from the
+cache.
+
+## Tests
+
+```sh
+cargo test
+```

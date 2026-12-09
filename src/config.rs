@@ -118,6 +118,26 @@ impl LauncherPaths {
         self.assets_dir().join("objects")
     }
 
+    /// Java runtimes that `sync` downloaded, one folder per major version.
+    pub fn java_dir(&self) -> PathBuf {
+        self.data_dir.join("java")
+    }
+
+    pub fn java_runtime_dir(&self, major: u32) -> PathBuf {
+        self.java_dir().join(major.to_string())
+    }
+
+    pub fn java_runtime_bin(&self, major: u32) -> PathBuf {
+        let name = if cfg!(windows) { "java.exe" } else { "java" };
+        self.java_runtime_dir(major).join("bin").join(name)
+    }
+
+    /// Named copy of an old asset index (`virtual`: true), e.g.
+    /// `assets/virtual/legacy/icons/icon_16x16.png`.
+    pub fn assets_virtual_dir(&self, asset_index_id: &str) -> PathBuf {
+        self.assets_dir().join("virtual").join(asset_index_id)
+    }
+
     /// Path of an asset object: `objects/<first 2 hex>/<sha1>`.
     pub fn asset_object(&self, hash: &str) -> PathBuf {
         let prefix = hash.get(0..2).unwrap_or("00");

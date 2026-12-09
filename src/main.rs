@@ -6,10 +6,11 @@ use anyhow::{Context, Result, anyhow};
 use clap::{Parser, Subcommand};
 
 use mc_offline_launcher::config::LauncherPaths;
-use mc_offline_launcher::launcher::{LAUNCHER_BRAND, java_major_version};
+use mc_offline_launcher::java_runtime::ensure_java_runtime;
+use mc_offline_launcher::launcher::LAUNCHER_BRAND;
 use mc_offline_launcher::{
-    CachedVersion, LaunchRequest, LauncherConfig, build_launch_plan, launch, list_cached,
-    remote_version_list, sync,
+    CachedVersion, LaunchRequest, LauncherConfig, build_launch_plan, choose_java, launch,
+    list_cached, remote_version_list, remove_version, sync,
 };
 
 #[derive(Parser, Debug)]
@@ -80,6 +81,24 @@ enum Command {
     /// List versions that are cached locally
     List,
 
+    /// Download a Java runtime into the cache (needs internet)
+    Java {
+        /// Java major version, for example 17 or 21
+        #[arg(long, value_name = "N")]
+        version: u32,
+    },
+
+    /// Delete cached versions to free disk space
+    Remove {
+        /// Version to delete; repeat the flag for more than one
+        #[arg(short, long, value_name = "VERSION", num_args = 1..)]
+        version: Vec<String>,
+
+        /// Delete every cached version that has no client jar (half downloads)
+        #[arg(long)]
+        partial: bool,
+    },
+
     /// List Minecraft versions from Mojang, with an installed marker
     Versions {
         /// Also list snapshots, betas and alphas
@@ -141,6 +160,8 @@ fn run(cli: Cli) -> Result<ExitCode> {
             &paths, version, username, server, port, java, ram, game_dir, dry_run,
         ),
         Command::List => run_list(&paths),
+        Command::Java { version } => run_java(&paths, version),
+        Command::Remove { version, partial } => run_remove(&paths, version, partial),
         Command::Versions { snapshots, limit } => run_versions(&paths, snapshots, limit),
         Command::Config {
             username,
@@ -225,7 +246,25 @@ fn run_launch(
         game_dir: game_dir.unwrap_or_else(|| paths.data_dir().join("game")),
     };
 
-    let plan = build_launch_plan(paths, &request)?;
+    let mut request = request;
+    let mut plan = build_launch_plan(paths, &request)?;
+
+    // Use a local java of the right major version when the configured one is
+    // not a match, for example Java 17 for 1.20.1 on a machine with Java 27.
+    if let Some(required) = plan.expected_java_major {
+        let choice = choose_java(paths, &request.java, Some(required));
+        if choice.java != request.java {
+            request.java = choice.java.clone();
+            plan = build_launch_plan(paths, &request)?;
+        }
+        if let Some(note) = choose_java(paths, &plan.java, plan.expected_java_major).note() {
+            eprintln!("warning: {note}");
+            eprintln!(
+                "Run `mc-offline sync --version {}` while online to fetch a Java {required} into the cache.",
+                request.version
+            );
+        }
+    }
 
     if dry_run {
         println!("{}", plan.describe());
@@ -244,27 +283,74 @@ fn run_launch(
     println!("Game dir:    {}", plan.game_dir.display());
     println!("Classpath:   {} entries", plan.classpath.len());
 
-    if let Some(expected) = plan.expected_java_major {
-        match java_major_version(&plan.java) {
-            Some(found) if found != expected => {
-                eprintln!(
-                    "warning: this version needs Java {expected}, but `{}` reports Java {found}",
-                    plan.java
-                );
-            }
-            None => {
-                eprintln!(
-                    "warning: cannot read the version of `{}`; expected Java {expected}",
-                    plan.java
-                );
-            }
-            _ => {}
-        }
-    }
-
+    println!("Java:        {}", plan.java);
     println!("Starting Minecraft ...");
     let code = launch(paths, &request)?;
     Ok(ExitCode::from((code & 0xff) as u8))
+}
+
+fn run_java(paths: &LauncherPaths, major: u32) -> Result<ExitCode> {
+    println!("Data directory: {}", paths.data_dir().display());
+    let progress = |message: &str| println!("{message}");
+    match ensure_java_runtime(paths, major, &progress) {
+        Ok(java) => {
+            println!("Java {major}: {java}");
+            Ok(ExitCode::SUCCESS)
+        }
+        Err(err) => {
+            eprintln!("error: {err}");
+            eprintln!("Install a Java {major} by hand and set `java_path` in config.toml.");
+            Ok(ExitCode::FAILURE)
+        }
+    }
+}
+
+fn run_remove(paths: &LauncherPaths, version: Vec<String>, partial: bool) -> Result<ExitCode> {
+    let mut targets = version;
+    if partial {
+        for cached in list_cached(paths)? {
+            if !cached.ready && !targets.contains(&cached.id) {
+                targets.push(cached.id);
+            }
+        }
+    }
+    if targets.is_empty() {
+        return Err(anyhow!(
+            "nothing to remove; pass --version <VERSION>, or --partial to remove half downloads"
+        ));
+    }
+
+    let mut failed = 0usize;
+    for id in &targets {
+        match remove_version(paths, id) {
+            Ok(report) => println!(
+                "Removed {}: {} file(s), {} freed",
+                report.version,
+                report.files,
+                format_bytes(report.freed_bytes)
+            ),
+            Err(err) => {
+                failed += 1;
+                eprintln!("cannot remove {id}: {err}");
+            }
+        }
+    }
+
+    // A removed version must not stay the default, or `launch` fails.
+    let mut config = paths.load_config()?;
+    if let Some(default) = config.default_version.clone() {
+        if targets.contains(&default) && !paths.version_dir(&default).is_dir() {
+            config.default_version = None;
+            paths.save_config(&config)?;
+            println!("Cleared default_version, because {default} is no longer cached.");
+        }
+    }
+
+    if failed > 0 {
+        return Ok(ExitCode::FAILURE);
+    }
+    println!("Libraries and assets stay in the cache, because other versions share them.");
+    Ok(ExitCode::SUCCESS)
 }
 
 fn run_versions(paths: &LauncherPaths, snapshots: bool, limit: usize) -> Result<ExitCode> {
@@ -415,6 +501,20 @@ fn print_config(config: &LauncherConfig) {
     );
     println!("server_port     = {}", config.server_port);
     println!("ram_mb          = {}", config.ram_mb);
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let value = bytes as f64;
+    if value >= GIB {
+        format!("{:.2} GiB", value / GIB)
+    } else if value >= MIB {
+        format!("{:.1} MiB", value / MIB)
+    } else {
+        format!("{:.0} KiB", value / KIB)
+    }
 }
 
 fn format_size(bytes: u64) -> String {

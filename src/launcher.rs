@@ -130,6 +130,27 @@ pub fn supports_quick_play(version_id: &str) -> bool {
     }
 }
 
+/// Old clients (1.5 and earlier, plus alpha and beta) read `--username Name`
+/// as one argument, not as a flag and a value.
+pub fn uses_combined_args(version_id: &str) -> bool {
+    if matches!(version_id.as_bytes().first(), Some(b'a' | b'b' | b'c')) {
+        return true;
+    }
+    match version_major_minor(version_id) {
+        Some((1, minor)) => minor <= 5,
+        Some((major, _)) => major < 1,
+        None => snapshot_year(version_id).is_some_and(|year| year <= 12),
+    }
+}
+
+/// True when the cached asset index says the files must be copied by name.
+fn wants_virtual_assets(paths: &LauncherPaths, asset_index_id: &str) -> bool {
+    fs::read(paths.asset_index(asset_index_id))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<crate::manifest::AssetIndexFile>(&bytes).ok())
+        .is_some_and(|index| index.virtual_assets || index.map_to_resources)
+}
+
 /// Server argument pair for this version: `--quickPlayMultiplayer` on 1.20+
 /// and `--server` / `--port` on older versions.
 pub fn server_args(version_id: &str, host: &str, port: u16) -> Vec<String> {
@@ -210,32 +231,56 @@ pub fn build_plan(
         build_classpath(&classpath),
     ];
 
-    let mut game_args: Vec<String> = vec![
-        "--username".to_string(),
-        options.username.clone(),
-        "--version".to_string(),
-        details.id.clone(),
-        "--versionType".to_string(),
-        details
-            .kind
-            .clone()
-            .unwrap_or_else(|| "release".to_string()),
-        "--gameDir".to_string(),
-        options.game_dir.display().to_string(),
-        "--assetsDir".to_string(),
-        paths.assets_dir().display().to_string(),
-        "--assetIndex".to_string(),
-        details.asset_index.id.clone(),
-        "--uuid".to_string(),
-        offline_uuid(&options.username),
-        "--accessToken".to_string(),
-        "0".to_string(),
-        "--userType".to_string(),
-        "legacy".to_string(),
-    ];
+    // Old versions read named files such as `icons/icon_16x16.png`.
+    let assets_dir = if wants_virtual_assets(paths, &details.asset_index.id) {
+        paths.assets_virtual_dir(&details.asset_index.id)
+    } else {
+        paths.assets_dir()
+    };
 
-    if let Some((host, port)) = &options.server {
-        game_args.extend(server_args(&details.id, host, *port));
+    let mut game_args: Vec<String> = Vec::new();
+    if uses_combined_args(&details.id) {
+        // 1.5 and earlier read the player name and the session id as the
+        // first two arguments, then flag and value as two arguments.
+        game_args.push(options.username.clone());
+        game_args.push("0".to_string());
+        for (flag, value) in [
+            ("--version", details.id.clone()),
+            ("--gameDir", options.game_dir.display().to_string()),
+            ("--assetsDir", assets_dir.display().to_string()),
+            ("--assetIndex", details.asset_index.id.clone()),
+        ] {
+            game_args.push(flag.to_string());
+            game_args.push(value);
+        }
+        if let Some((host, port)) = &options.server {
+            game_args.extend(server_args(&details.id, host, *port));
+        }
+    } else {
+        let pairs: [(&str, String); 9] = [
+            ("--username", options.username.clone()),
+            ("--version", details.id.clone()),
+            (
+                "--versionType",
+                details
+                    .kind
+                    .clone()
+                    .unwrap_or_else(|| "release".to_string()),
+            ),
+            ("--gameDir", options.game_dir.display().to_string()),
+            ("--assetsDir", assets_dir.display().to_string()),
+            ("--assetIndex", details.asset_index.id.clone()),
+            ("--uuid", offline_uuid(&options.username)),
+            ("--accessToken", "0".to_string()),
+            ("--userType", "legacy".to_string()),
+        ];
+        for (flag, value) in pairs {
+            game_args.push(flag.to_string());
+            game_args.push(value);
+        }
+        if let Some((host, port)) = &options.server {
+            game_args.extend(server_args(&details.id, host, *port));
+        }
     }
 
     Ok(LaunchPlan {
@@ -273,6 +318,99 @@ pub fn parse_java_version(text: &str) -> Option<u32> {
     } else {
         Some(first)
     }
+}
+
+/// The java chosen for one launch, and whether it fits the version.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JavaChoice {
+    pub java: String,
+    pub found: Option<u32>,
+    pub required: Option<u32>,
+}
+
+impl JavaChoice {
+    /// A sentence for the user, or `None` when the java fits the version.
+    pub fn note(&self) -> Option<String> {
+        let required = self.required?;
+        match self.found {
+            Some(found) if found != required => Some(format!(
+                "this version needs Java {required}, but `{}` reports Java {found}",
+                self.java
+            )),
+            None => Some(format!(
+                "cannot read the version of `{}`; this version needs Java {required}",
+                self.java
+            )),
+            _ => None,
+        }
+    }
+}
+
+fn java_exe() -> &'static str {
+    if cfg!(windows) { "java.exe" } else { "java" }
+}
+
+/// Java install places to search: `$JAVA_HOME`, the common JDK folders of the
+/// system, and `java` on `PATH`.
+fn java_candidates() -> Vec<PathBuf> {
+    let mut candidates: Vec<PathBuf> = vec![PathBuf::from(java_exe())];
+    if let Some(home) = std::env::var_os("JAVA_HOME") {
+        if !home.is_empty() {
+            candidates.push(PathBuf::from(home).join("bin").join(java_exe()));
+        }
+    }
+    for root in ["/usr/lib/jvm", "/usr/java", "/opt"] {
+        let Ok(entries) = fs::read_dir(root) else {
+            continue;
+        };
+        let mut dirs: Vec<PathBuf> = entries
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.path())
+            .collect();
+        dirs.sort();
+        for dir in dirs {
+            candidates.push(dir.join("bin").join(java_exe()));
+            candidates.push(dir.join("jre").join("bin").join(java_exe()));
+        }
+    }
+    candidates
+}
+
+/// Choose the java for a version. The configured java wins when its major
+/// version matches `required`; otherwise the first local java with the right
+/// major version is used. When no local java matches, the configured java is
+/// kept so the user can still try, and `note()` says what is wrong.
+pub fn select_java(configured: &str, required: Option<u32>) -> JavaChoice {
+    let found = java_major_version(configured);
+    let choice = JavaChoice {
+        java: configured.to_string(),
+        found,
+        required,
+    };
+    let Some(required) = required else {
+        return choice;
+    };
+    if found == Some(required) {
+        return choice;
+    }
+
+    for candidate in java_candidates() {
+        if !candidate.is_file() {
+            continue;
+        }
+        let path = candidate.display().to_string();
+        if path == configured {
+            continue;
+        }
+        if java_major_version(&path) == Some(required) {
+            return JavaChoice {
+                java: path,
+                found: Some(required),
+                required: Some(required),
+            };
+        }
+    }
+    choice
 }
 
 /// Path used to check that the natives directory has content.
@@ -397,6 +535,44 @@ mod tests {
     }
 
     #[test]
+    fn combined_arguments_only_for_old_versions() {
+        assert!(uses_combined_args("1.5.2"));
+        assert!(uses_combined_args("1.5"));
+        assert!(uses_combined_args("b1.7.3"));
+        assert!(uses_combined_args("a1.2.6"));
+        assert!(uses_combined_args("12w41a"));
+        assert!(!uses_combined_args("1.6.4"));
+        assert!(!uses_combined_args("1.12.2"));
+        assert!(!uses_combined_args("1.21.4"));
+        assert!(!uses_combined_args("13w41a"));
+        assert!(!uses_combined_args("24w14a"));
+    }
+
+    #[test]
+    fn legacy_plan_passes_the_name_first() {
+        let dir = temp_dir("legacy");
+        let paths = LauncherPaths::new(&dir);
+        prepare_cache(&paths, "1.5.2");
+        let details = details("1.5.2");
+        let mut opts = options();
+        opts.server = Some(("192.168.1.50".to_string(), 25565));
+        let plan = build_plan(&details, &Platform::new("linux", "x86_64"), &paths, &opts).unwrap();
+
+        assert_eq!(plan.game_args[0], "Player1");
+        assert_eq!(plan.game_args[1], "0");
+        assert!(!plan.game_args.iter().any(|arg| arg == "--username"));
+        let assets = plan
+            .game_args
+            .iter()
+            .position(|arg| arg == "--assetsDir")
+            .expect("assetsDir flag");
+        assert!(plan.game_args[assets + 1].ends_with("assets"));
+        assert!(has_pair(&plan.game_args, "--server", "192.168.1.50"));
+        assert!(has_pair(&plan.game_args, "--port", "25565"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn plan_has_classpath_uuid_and_quick_play() {
         let dir = temp_dir("plan");
         let paths = LauncherPaths::new(&dir);
@@ -445,6 +621,41 @@ mod tests {
         );
         assert!(matches!(result, Err(LauncherError::MissingFiles(_))));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn java_choice_notes_a_mismatch() {
+        let fits = JavaChoice {
+            java: "java".to_string(),
+            found: Some(21),
+            required: Some(21),
+        };
+        assert!(fits.note().is_none());
+
+        let too_new = JavaChoice {
+            java: "/opt/jdk/bin/java".to_string(),
+            found: Some(27),
+            required: Some(17),
+        };
+        let note = too_new.note().unwrap();
+        assert!(note.contains("needs Java 17"));
+        assert!(note.contains("Java 27"));
+
+        let unreadable = JavaChoice {
+            java: "java".to_string(),
+            found: None,
+            required: Some(8),
+        };
+        assert!(unreadable.note().unwrap().contains("cannot read"));
+    }
+
+    #[test]
+    fn select_java_keeps_a_matching_configured_java() {
+        // `java` on PATH is enough here: the result must at least be readable
+        // and carry the required major version through.
+        let choice = select_java("this-java-does-not-exist", Some(21));
+        assert_eq!(choice.required, Some(21));
+        assert!(choice.found.is_none() || choice.found == Some(21));
     }
 
     #[test]

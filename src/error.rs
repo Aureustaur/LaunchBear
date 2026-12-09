@@ -38,6 +38,12 @@ pub enum LauncherError {
     #[error("version `{0}` is not in the Mojang version manifest")]
     VersionNotInManifest(String),
 
+    #[error("cannot set up a Java runtime: {0}")]
+    JavaRuntime(String),
+
+    #[error("`{0}` is not a valid version id")]
+    InvalidVersionId(String),
+
     #[error("no data directory; set --data-dir or $XDG_DATA_HOME / $HOME")]
     NoDataDir,
 

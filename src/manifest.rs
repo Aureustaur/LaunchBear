@@ -207,6 +207,15 @@ pub struct AssetIndex {
 pub struct AssetIndexFile {
     #[serde(default)]
     pub objects: HashMap<String, AssetObject>,
+    /// Old versions (1.5 and earlier) read named files such as
+    /// `icons/icon_16x16.png`, so the objects must be copied to a folder that
+    /// keeps the names.
+    #[serde(rename = "virtual", default)]
+    pub virtual_assets: bool,
+    /// Old indexes say `map_to_resources` instead of `virtual`. Both mean the
+    /// client wants the files by name.
+    #[serde(default)]
+    pub map_to_resources: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]

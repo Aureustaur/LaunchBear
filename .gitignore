@@ -3,3 +3,6 @@
 
 # Temporary download files
 *.part
+
+# Packages from packaging/make-packages.sh
+/dist/

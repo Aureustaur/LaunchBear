@@ -5,18 +5,18 @@
 
   **Offline-first Minecraft: Java Edition launcher in Rust. One download, then the game starts with no account, no network, and no telemetry.**
 
-  [![Version: v0.1.0](https://img.shields.io/badge/Version-v0.1.0-success.svg)](https://github.com/Aureustaur/LaunchBear/releases)
+  [![Version: v1.0.0](https://img.shields.io/badge/Version-v1.0.0-success.svg)](https://github.com/Aureustaur/LaunchBear/releases)
   [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
   [![Platform: Linux | macOS | Windows](https://img.shields.io/badge/Platform-Linux_%7C_macOS_%7C_Windows-orange.svg)](#build)
   [![Stack: Rust | egui](https://img.shields.io/badge/Stack-Rust_%7C_egui-red.svg)](#architecture)
-  [![Tests: 41 passing](https://img.shields.io/badge/Tests-41_passing-brightgreen.svg)](#testing)
+  [![Tests: 47 passing](https://img.shields.io/badge/Tests-47_passing-brightgreen.svg)](#testing)
   [![Local-First: No Account | No Telemetry](https://img.shields.io/badge/Local--First-No_Account_%7C_No_Telemetry-success.svg)](#how-it-stays-offline)
 
   [**Releases**](https://github.com/Aureustaur/LaunchBear/releases) · [**Report Bug**](https://github.com/Aureustaur/LaunchBear/issues) · [**Request Feature**](https://github.com/Aureustaur/LaunchBear/issues)
 
   ---
 
-  [Why LaunchBear](#why-launchbear) · [Features](#features) · [Build](#build) · [Quick Start](#quick-start) · [Window](#window) · [Old Versions](#old-versions) · [Cache](#cache-layout) · [Offline](#how-it-stays-offline) · [Architecture](#architecture) · [Testing](#testing) · [Bear Built](#bear-built-ecosystem) · [License](#license)
+  [Why LaunchBear](#why-launchbear) · [Features](#features) · [Install](#install) · [Build](#build) · [Quick Start](#quick-start) · [Window](#window) · [Old Versions](#old-versions) · [Cache](#cache-layout) · [Offline](#how-it-stays-offline) · [Architecture](#architecture) · [Testing](#testing) · [Bear Built](#bear-built-ecosystem) · [License](#license)
 </div>
 
 ---
@@ -60,6 +60,27 @@ The official launcher wants an account and a network connection every time. A LA
 
 ---
 
+## Install
+
+The release page holds one file for each system. A tag such as `v1.0.0` makes GitHub Actions build them and attach them to the release.
+
+| System | File | Install |
+| :--- | :--- | :--- |
+| Debian, Ubuntu, Mint | `launchbear_1.0.0_amd64.deb` | `sudo apt install ./launchbear_1.0.0_amd64.deb` |
+| Fedora, openSUSE | `launchbear-1.0.0-1.x86_64.rpm` | `sudo dnf install ./launchbear-1.0.0-1.x86_64.rpm` |
+| Arch, CachyOS, Manjaro | `launchbear-1.0.0-1-x86_64.pkg.tar.zst` | `sudo pacman -U ./launchbear-1.0.0-1-x86_64.pkg.tar.zst` |
+| Windows 10 and 11 | `launchbear-1.0.0-windows-x86_64.zip` | Unpack it, then run `mc-offline-gui.exe` |
+
+Each Linux package puts `mc-offline` and `mc-offline-gui` in `/usr/bin`, a menu entry named **LaunchBear**, the icon and the licence. The Windows zip holds the two `.exe` files, the licence and this README. Windows may warn that the program is unsigned; press **More info**, then **Run anyway**.
+
+`SHA256SUMS` on the release page holds the checksum of every file:
+
+```sh
+sha256sum -c SHA256SUMS --ignore-missing
+```
+
+---
+
 ## Build
 
 Rust 1.85 or newer is needed. A Java runtime is not needed by hand.
@@ -74,6 +95,14 @@ ln -sf "$PWD/target/release/mc-offline-gui" ~/.local/bin/mc-offline-gui
 ```
 
 The links point at `target/release`, so a new build is used at once.
+
+To make the packages by hand, after a release build:
+
+```sh
+sh packaging/make-packages.sh 1.0.0 target/release dist
+```
+
+This writes the `.deb`, the Arch package and — when `rpmbuild` is installed — the `.rpm` into `dist/`. `PACKAGES=deb` or `PACKAGES=rpm,arch` picks some of them.
 
 ---
 

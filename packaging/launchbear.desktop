@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=LaunchBear
+Comment=Offline Minecraft: Java Edition launcher
+Exec=mc-offline-gui
+Icon=launchbear
+Terminal=false
+Categories=Game;
+Keywords=minecraft;launcher;offline;
+StartupWMClass=mc-offline-gui

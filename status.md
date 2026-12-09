@@ -155,6 +155,29 @@ off while a game runs, like the Install tab buttons.
   With the `forget_java_version` line removed, that test fails with `the
   unpacked Java does not report version 21`.
 
+### Release 1.0
+
+The version is `1.0.0`. The release page gets these files from GitHub Actions
+on a `v*` tag:
+
+- `launchbear_1.0.0_amd64.deb` for Debian and Ubuntu.
+- `launchbear-1.0.0-1.x86_64.rpm` for Fedora and openSUSE.
+- `launchbear-1.0.0-1-x86_64.pkg.tar.zst` for Arch, made with `.PKGINFO` and
+  `.MTREE`.
+- `launchbear-1.0.0-windows-x86_64.zip` with both `.exe` files.
+- `SHA256SUMS` over all of them.
+
+`packaging/make-packages.sh` builds the three Linux packages from one staged
+folder, so they hold the same files: both programs in `/usr/bin`, a
+`launchbear.desktop` entry, the 512 px icon, the licence and the README.
+`PACKAGES=deb` (or `rpm,arch`) picks some of them. The `.rpm` needs `rpmbuild`
+and is skipped with a message when that is missing. A manual workflow run only
+builds the files; only a tag makes the release.
+
+Local checks: both local packages list the expected files, `dpkg-deb -I` shows
+the control fields, and `pacman -Qip`/`pacman -Qlp` read the Arch package. The
+`.rpm` and the Windows build can only be checked by the GitHub Actions run.
+
 ### Git
 
 `main` is public at <https://github.com/Aureustaur/launchbear>. The review

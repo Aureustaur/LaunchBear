@@ -6,6 +6,7 @@
   **Offline-first Minecraft: Java Edition launcher in Rust. One download, then the game starts with no account, no network, and no telemetry.**
 
   [![Version: v0.1.0](https://img.shields.io/badge/Version-v0.1.0-success.svg)](https://github.com/Aureustaur/LaunchBear/releases)
+  [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
   [![Platform: Linux | macOS | Windows](https://img.shields.io/badge/Platform-Linux_%7C_macOS_%7C_Windows-orange.svg)](#build)
   [![Stack: Rust | egui](https://img.shields.io/badge/Stack-Rust_%7C_egui-red.svg)](#architecture)
   [![Tests: 41 passing](https://img.shields.io/badge/Tests-41_passing-brightgreen.svg)](#testing)
@@ -15,7 +16,7 @@
 
   ---
 
-  [Why LaunchBear](#why-launchbear) · [Features](#features) · [Build](#build) · [Quick Start](#quick-start) · [Window](#window) · [Old Versions](#old-versions) · [Cache](#cache-layout) · [Offline](#how-it-stays-offline) · [Architecture](#architecture) · [Testing](#testing) · [Bear Built](#bear-built-ecosystem)
+  [Why LaunchBear](#why-launchbear) · [Features](#features) · [Build](#build) · [Quick Start](#quick-start) · [Window](#window) · [Old Versions](#old-versions) · [Cache](#cache-layout) · [Offline](#how-it-stays-offline) · [Architecture](#architecture) · [Testing](#testing) · [Bear Built](#bear-built-ecosystem) · [License](#license)
 </div>
 
 ---
@@ -165,6 +166,16 @@ cargo clippy --all-targets
 ```
 
 The tests cover the offline UUID, argument order for old and new versions, quick play, Java choice, cache sizes, removal, the import, the download resume and the cache folder move.
+
+---
+
+## License
+
+LaunchBear is released under the **Apache License 2.0**. You may use, change and share it, also for commercial work, as long as you keep the copyright and license notices. The full text is in [LICENSE](LICENSE).
+
+Copyright 2026 Aureus K'Tharr (Aureustaur).
+
+Minecraft is a trademark of Mojang Studios. This project is not made by, endorsed by or supported by Mojang or Microsoft. The launcher downloads the game files from Mojang's own servers; it does not include them.
 
 ---
 

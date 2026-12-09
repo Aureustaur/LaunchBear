@@ -3,6 +3,7 @@ name = "mc-offline-launcher"
 version = "0.1.0"
 edition = "2024"
 description = "Offline-first Minecraft: Java Edition launcher"
+license = "Apache-2.0"
 autobins = false
 
 # Own workspace root: an unrelated workspace in the home directory must not

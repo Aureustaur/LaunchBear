@@ -178,6 +178,19 @@ Local checks: both local packages list the expected files, `dpkg-deb -I` shows
 the control fields, and `pacman -Qip`/`pacman -Qlp` read the Arch package. The
 `.rpm` and the Windows build can only be checked by the GitHub Actions run.
 
+### Release v1.0.0
+
+Tag `v1.0.0` is pushed and the release is public. A manual workflow run
+(`48428957589`) built all four files first and passed. The tag run
+(`48430569839`) built them again and attached them to the release, with
+`SHA256SUMS`. The assets are 14 MiB each; the window makes the packages large.
+Downloading the `.deb` and the Arch package back and running
+`sha256sum -c SHA256SUMS` gave `OK`. The `.rpm` is a valid RPM v3 for x86_64
+with the name, licence and description in its header, but it was not installed
+on a Fedora system. The Windows zip was listed, not run on Windows.
+
+The release notes list the four files and the install command for each.
+
 ### Git
 
 `main` is public at <https://github.com/Aureustaur/launchbear>. The review

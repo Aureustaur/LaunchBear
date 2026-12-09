@@ -1,15 +1,20 @@
-//! Small desktop window for offline play.
+//! Desktop window for LaunchBear.
 //!
-//! The window lists only versions that are already in the local cache, so it
-//! makes no network request. It starts the same `LaunchPlan` as the CLI.
+//! Two tabs: **Play** starts a version from the local cache, **Install** fetches
+//! the Mojang version list and downloads the versions you pick. Only the
+//! Install tab uses the network.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
 use mc_offline_launcher::config::{LauncherConfig, LauncherPaths};
-use mc_offline_launcher::{CachedVersion, LaunchRequest, build_launch_plan, list_cached};
+use mc_offline_launcher::{
+    CachedVersion, LaunchRequest, RemoteVersion, build_launch_plan, list_cached,
+    remote_version_list, sync_with_progress,
+};
 
 /// The logo is compiled into the binary, so the window needs no extra file.
 const LOGO_JPEG: &[u8] = include_bytes!("../../LaunchBear_icon.jpeg");
@@ -33,8 +38,30 @@ enum Status {
     Failed(String),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Play,
+    Install,
+}
+
+/// Messages from the install thread.
+enum InstallEvent {
+    Progress(String),
+    Finished {
+        id: String,
+        downloaded: usize,
+        skipped: usize,
+        error: Option<String>,
+    },
+    Done {
+        ok: usize,
+        failed: usize,
+    },
+}
+
 struct GuiApp {
     logo: egui::TextureHandle,
+    tab: Tab,
     paths: LauncherPaths,
     config: LauncherConfig,
     username: String,
@@ -45,6 +72,15 @@ struct GuiApp {
     status: Status,
     game: Option<Receiver<Result<i32, String>>>,
     last_refresh: Instant,
+    remote_versions: Vec<RemoteVersion>,
+    remote_loading: bool,
+    remote_error: Option<String>,
+    remote_rx: Option<Receiver<Result<Vec<RemoteVersion>, String>>>,
+    show_snapshots: bool,
+    checked: HashSet<String>,
+    install_busy: bool,
+    install_status: String,
+    install_rx: Option<Receiver<InstallEvent>>,
 }
 
 /// Dropdown text for one cached version.
@@ -59,6 +95,21 @@ fn version_label(version: &CachedVersion) -> String {
     label
 }
 
+/// Checkbox text for one version of the Mojang list.
+fn remote_label(version: &RemoteVersion, installed: bool) -> String {
+    let mut label = version.id.clone();
+    if version.kind != "release" {
+        label.push_str(&format!("  ({})", version.kind));
+    }
+    if let Some(date) = version.release_time.as_deref().and_then(|d| d.get(0..10)) {
+        label.push_str(&format!("  {date}"));
+    }
+    if installed {
+        label.push_str("  - installed");
+    }
+    label
+}
+
 impl GuiApp {
     fn new(paths: LauncherPaths, ctx: &egui::Context) -> Self {
         let (width, height, rgba) = logo_rgba();
@@ -68,23 +119,31 @@ impl GuiApp {
             egui::TextureOptions::LINEAR,
         );
         let config = paths.load_config().unwrap_or_default();
-        let username = config.username.clone();
-        let server_text = config.server_ip.clone().unwrap_or_default();
-        let port_text = config.server_port.to_string();
         let mut app = Self {
             logo,
+            tab: Tab::Play,
             paths,
+            username: config.username.clone(),
+            server_text: config.server_ip.clone().unwrap_or_default(),
+            port_text: config.server_port.to_string(),
             config,
-            username,
-            server_text,
-            port_text,
             versions: Vec::new(),
             selected_version: None,
             status: Status::Idle,
             game: None,
             last_refresh: Instant::now(),
+            remote_versions: Vec::new(),
+            remote_loading: false,
+            remote_error: None,
+            remote_rx: None,
+            show_snapshots: false,
+            checked: HashSet::new(),
+            install_busy: false,
+            install_status: String::new(),
+            install_rx: None,
         };
         app.refresh_versions();
+        app.load_remote();
         app
     }
 
@@ -131,7 +190,7 @@ impl GuiApp {
 
     fn play(&mut self) {
         let Some(version) = self.selected_version.clone() else {
-            self.status = Status::Failed("No cached version. Run sync first.".to_string());
+            self.status = Status::Failed("No cached version. Install one first.".to_string());
             return;
         };
         let username = self.username.trim().to_string();
@@ -204,21 +263,359 @@ impl GuiApp {
             }
         }
     }
+
+    /// Ask the network for the Mojang version list, off the UI thread.
+    fn load_remote(&mut self) {
+        if self.remote_loading {
+            return;
+        }
+        self.remote_loading = true;
+        self.remote_error = None;
+        let (sender, receiver) = channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(remote_version_list().map_err(|err| err.to_string()));
+        });
+        self.remote_rx = Some(receiver);
+    }
+
+    fn poll_remote(&mut self) {
+        let Some(receiver) = self.remote_rx.take() else {
+            return;
+        };
+        let mut keep = true;
+        match receiver.try_recv() {
+            Ok(Ok(list)) => {
+                self.remote_versions = list;
+                self.remote_loading = false;
+                self.remote_error = None;
+                keep = false;
+            }
+            Ok(Err(message)) => {
+                self.remote_error = Some(message);
+                self.remote_loading = false;
+                keep = false;
+            }
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => {
+                self.remote_error = Some("The version list request stopped.".to_string());
+                self.remote_loading = false;
+                keep = false;
+            }
+        }
+        if keep {
+            self.remote_rx = Some(receiver);
+        }
+    }
+
+    fn start_install(&mut self) {
+        if self.install_busy || self.checked.is_empty() {
+            return;
+        }
+        let mut ids: Vec<String> = self.checked.iter().cloned().collect();
+        ids.sort();
+        let paths = self.paths.clone();
+        let (sender, receiver) = channel();
+
+        std::thread::spawn(move || {
+            let mut ok = 0usize;
+            let mut failed = 0usize;
+            for id in ids {
+                let progress_sender = sender.clone();
+                let progress = move |message: &str| {
+                    let _ = progress_sender.send(InstallEvent::Progress(message.to_string()));
+                };
+                match sync_with_progress(&paths, &id, 8, &progress) {
+                    Ok(report) => {
+                        let error = if report.failures.is_empty() {
+                            None
+                        } else {
+                            Some(format!("{} file(s) failed", report.failures.len()))
+                        };
+                        if error.is_none() {
+                            ok += 1;
+                        } else {
+                            failed += 1;
+                        }
+                        let _ = sender.send(InstallEvent::Finished {
+                            id,
+                            downloaded: report.downloaded,
+                            skipped: report.skipped,
+                            error,
+                        });
+                    }
+                    Err(err) => {
+                        failed += 1;
+                        let _ = sender.send(InstallEvent::Finished {
+                            id,
+                            downloaded: 0,
+                            skipped: 0,
+                            error: Some(err.to_string()),
+                        });
+                    }
+                }
+            }
+            let _ = sender.send(InstallEvent::Done { ok, failed });
+        });
+
+        self.install_rx = Some(receiver);
+        self.install_busy = true;
+        self.install_status = "Starting ...".to_string();
+    }
+
+    fn poll_install(&mut self) {
+        let Some(receiver) = self.install_rx.take() else {
+            return;
+        };
+        let mut keep = true;
+        loop {
+            match receiver.try_recv() {
+                Ok(InstallEvent::Progress(message)) => {
+                    self.install_status = message;
+                }
+                Ok(InstallEvent::Finished {
+                    id,
+                    downloaded,
+                    skipped,
+                    error,
+                }) => {
+                    self.install_status = match error {
+                        None => format!("{id}: {downloaded} downloaded, {skipped} already cached"),
+                        Some(err) => format!("{id} failed: {err}"),
+                    };
+                }
+                Ok(InstallEvent::Done { ok, failed }) => {
+                    self.install_busy = false;
+                    self.install_status = format!("Finished: {ok} installed, {failed} failed.");
+                    self.checked.clear();
+                    self.refresh_versions();
+                    keep = false;
+                    break;
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    self.install_busy = false;
+                    if self.install_status.is_empty() {
+                        self.install_status = "Install stopped unexpectedly.".to_string();
+                    }
+                    keep = false;
+                    break;
+                }
+            }
+        }
+        if keep {
+            self.install_rx = Some(receiver);
+        }
+    }
+
+    fn play_tab(&mut self, ui: &mut egui::Ui) {
+        ui.label("Start a version from the local cache. No network needed.");
+        ui.add_space(8.0);
+
+        egui::Grid::new("profile")
+            .num_columns(2)
+            .spacing([10.0, 8.0])
+            .show(ui, |ui| {
+                ui.label("Username");
+                ui.add(egui::TextEdit::singleline(&mut self.username).desired_width(f32::INFINITY));
+                ui.end_row();
+
+                ui.label("Version");
+                ui.horizontal(|ui| {
+                    let selected = self
+                        .selected_version
+                        .clone()
+                        .unwrap_or_else(|| "No cached version".to_string());
+                    ui.add_enabled_ui(!self.versions.is_empty(), |ui| {
+                        egui::ComboBox::from_id_salt("version")
+                            .width(180.0)
+                            .selected_text(selected)
+                            .show_ui(ui, |ui| {
+                                for version in &self.versions {
+                                    let id = version.id.clone();
+                                    let chosen =
+                                        self.selected_version.as_deref() == Some(id.as_str());
+                                    let clicked = ui
+                                        .add_enabled_ui(version.ready, |ui| {
+                                            ui.selectable_label(chosen, version_label(version))
+                                        })
+                                        .inner
+                                        .clicked();
+                                    if clicked {
+                                        self.selected_version = Some(id);
+                                    }
+                                }
+                            });
+                    });
+                    if ui
+                        .button("Refresh")
+                        .on_hover_text("Read the cache again after a sync")
+                        .clicked()
+                    {
+                        self.refresh_versions();
+                    }
+                });
+                ui.end_row();
+
+                ui.label("Server IP");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.server_text)
+                        .hint_text("empty = no auto-connect")
+                        .desired_width(f32::INFINITY),
+                );
+                ui.end_row();
+
+                ui.label("Port");
+                ui.add(egui::TextEdit::singleline(&mut self.port_text).desired_width(80.0));
+                ui.end_row();
+            });
+
+        if self.versions.is_empty() {
+            ui.add_space(6.0);
+            ui.label("No cached version yet. Open the Install tab and add one.");
+        }
+
+        ui.add_space(12.0);
+        let button_text = if self.game.is_some() {
+            "Running ..."
+        } else {
+            "Play Offline"
+        };
+        let button = egui::Button::new(egui::RichText::new(button_text).size(22.0))
+            .min_size(egui::vec2(ui.available_width(), 46.0));
+        if ui.add_enabled(self.can_play(), button).clicked() {
+            self.play();
+        }
+
+        ui.add_space(8.0);
+        match &self.status {
+            Status::Idle => {
+                ui.label(format!("Cache: {}", self.paths.data_dir().display()));
+            }
+            Status::Running => {
+                ui.label("Minecraft started. This window stays open until the game ends.");
+            }
+            Status::Finished(code) => {
+                if *code == 0 {
+                    ui.label("Minecraft closed.");
+                } else {
+                    ui.label(format!("Minecraft closed with exit code {code}."));
+                }
+            }
+            Status::Failed(message) => {
+                ui.label(egui::RichText::new(message).color(egui::Color32::from_rgb(220, 80, 80)));
+            }
+        }
+    }
+
+    fn install_tab(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(!self.remote_loading, egui::Button::new("Refresh list"))
+                .on_hover_text("Get the version list from Mojang (needs internet)")
+                .clicked()
+            {
+                self.load_remote();
+            }
+            if self.remote_loading {
+                ui.spinner();
+                ui.label("Loading versions from Mojang ...");
+            } else if let Some(message) = &self.remote_error {
+                ui.label(egui::RichText::new(message).color(egui::Color32::from_rgb(220, 80, 80)));
+            } else if !self.remote_versions.is_empty() {
+                ui.label(format!("{} versions", self.remote_versions.len()));
+            } else {
+                ui.label("No version list yet.");
+            }
+        });
+        ui.add_space(4.0);
+        ui.checkbox(&mut self.show_snapshots, "Show snapshots and old builds");
+        ui.add_space(4.0);
+
+        let remote = self.remote_versions.clone();
+        let show_snapshots = self.show_snapshots;
+        let installed: HashSet<String> = self
+            .versions
+            .iter()
+            .filter(|version| version.ready)
+            .map(|version| version.id.clone())
+            .collect();
+
+        egui::ScrollArea::vertical()
+            .max_height(250.0)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for version in remote
+                    .iter()
+                    .filter(|version| show_snapshots || version.kind == "release")
+                {
+                    let mut checked = self.checked.contains(&version.id);
+                    let label = remote_label(version, installed.contains(&version.id));
+                    if ui.checkbox(&mut checked, label).changed() {
+                        if checked {
+                            self.checked.insert(version.id.clone());
+                        } else {
+                            self.checked.remove(&version.id);
+                        }
+                    }
+                }
+            });
+
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            let count = self.checked.len();
+            let text = match count {
+                0 => "Install selected".to_string(),
+                1 => "Install 1 version".to_string(),
+                _ => format!("Install {count} versions"),
+            };
+            if ui
+                .add_enabled(
+                    count > 0 && !self.install_busy,
+                    egui::Button::new(text).min_size(egui::vec2(170.0, 30.0)),
+                )
+                .clicked()
+            {
+                self.start_install();
+            }
+            if ui
+                .add_enabled(count > 0 && !self.install_busy, egui::Button::new("Clear"))
+                .clicked()
+            {
+                self.checked.clear();
+            }
+        });
+
+        ui.add_space(6.0);
+        if self.install_busy {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(&self.install_status);
+            });
+        } else if !self.install_status.is_empty() {
+            ui.label(&self.install_status);
+        }
+    }
 }
 
 impl eframe::App for GuiApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_game();
+        self.poll_remote();
+        self.poll_install();
+
         if self.game.is_some() {
             // Minecraft runs for a long time; poll its exit code slowly.
             ctx.request_repaint_after(Duration::from_millis(250));
-        } else {
-            // Pick up a new version after a sync in another terminal.
-            if self.last_refresh.elapsed() >= Duration::from_secs(5) {
-                self.refresh_versions();
-            }
-            ctx.request_repaint_after(Duration::from_secs(5));
+            return;
         }
+        if self.remote_loading || self.install_busy {
+            ctx.request_repaint_after(Duration::from_millis(250));
+        }
+        // Pick up new files after a sync, here or in another terminal.
+        if self.last_refresh.elapsed() >= Duration::from_secs(5) {
+            self.refresh_versions();
+        }
+        ctx.request_repaint_after(Duration::from_secs(5));
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -235,109 +632,17 @@ impl eframe::App for GuiApp {
                 });
             });
             ui.add_space(6.0);
-            ui.label("Start a version from the local cache. No network needed.");
-            ui.add_space(10.0);
 
-            egui::Grid::new("profile")
-                .num_columns(2)
-                .spacing([10.0, 8.0])
-                .show(ui, |ui| {
-                    ui.label("Username");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.username).desired_width(f32::INFINITY),
-                    );
-                    ui.end_row();
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut self.tab, Tab::Play, "Play");
+                ui.selectable_value(&mut self.tab, Tab::Install, "Install versions");
+            });
+            ui.separator();
+            ui.add_space(6.0);
 
-                    ui.label("Version");
-                    ui.horizontal(|ui| {
-                        let selected = self
-                            .selected_version
-                            .clone()
-                            .unwrap_or_else(|| "No cached version".to_string());
-                        ui.add_enabled_ui(!self.versions.is_empty(), |ui| {
-                            egui::ComboBox::from_id_salt("version")
-                                .width(180.0)
-                                .selected_text(selected)
-                                .show_ui(ui, |ui| {
-                                    for version in &self.versions {
-                                        let id = version.id.clone();
-                                        let chosen =
-                                            self.selected_version.as_deref() == Some(id.as_str());
-                                        let clicked = ui
-                                            .add_enabled_ui(version.ready, |ui| {
-                                                ui.selectable_label(chosen, version_label(version))
-                                            })
-                                            .inner
-                                            .clicked();
-                                        if clicked {
-                                            self.selected_version = Some(id);
-                                        }
-                                    }
-                                });
-                        });
-                        if ui
-                            .button("Refresh")
-                            .on_hover_text("Read the cache again after a sync")
-                            .clicked()
-                        {
-                            self.refresh_versions();
-                        }
-                    });
-                    ui.end_row();
-
-                    ui.label("Server IP");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.server_text)
-                            .hint_text("empty = no auto-connect")
-                            .desired_width(f32::INFINITY),
-                    );
-                    ui.end_row();
-
-                    ui.label("Port");
-                    ui.add(egui::TextEdit::singleline(&mut self.port_text).desired_width(80.0));
-                    ui.end_row();
-                });
-
-            if self.versions.is_empty() {
-                ui.add_space(6.0);
-                ui.label(
-                    "No cached version yet. Run `mc-offline sync --version <VERSION>` in a \
-                     terminal; this list fills in on its own.",
-                );
-            }
-
-            ui.add_space(12.0);
-            let button_text = if self.game.is_some() {
-                "Running ..."
-            } else {
-                "Play Offline"
-            };
-            let button = egui::Button::new(egui::RichText::new(button_text).size(22.0))
-                .min_size(egui::vec2(ui.available_width(), 46.0));
-            if ui.add_enabled(self.can_play(), button).clicked() {
-                self.play();
-            }
-
-            ui.add_space(8.0);
-            match &self.status {
-                Status::Idle => {
-                    ui.label(format!("Cache: {}", self.paths.data_dir().display()));
-                }
-                Status::Running => {
-                    ui.label("Minecraft started. The window stays open until the game ends.");
-                }
-                Status::Finished(code) => {
-                    if *code == 0 {
-                        ui.label("Minecraft closed.");
-                    } else {
-                        ui.label(format!("Minecraft closed with exit code {code}."));
-                    }
-                }
-                Status::Failed(message) => {
-                    ui.label(
-                        egui::RichText::new(message).color(egui::Color32::from_rgb(220, 80, 80)),
-                    );
-                }
+            match self.tab {
+                Tab::Play => self.play_tab(ui),
+                Tab::Install => self.install_tab(ui),
             }
         });
     }
@@ -368,8 +673,8 @@ fn main() -> eframe::Result<()> {
     let (width, height, rgba) = logo_rgba();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([460.0, 420.0])
-            .with_min_inner_size([420.0, 380.0])
+            .with_inner_size([480.0, 620.0])
+            .with_min_inner_size([460.0, 560.0])
             .with_icon(egui::IconData {
                 rgba,
                 width,

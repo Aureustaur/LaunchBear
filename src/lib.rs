@@ -57,6 +57,17 @@ impl SyncReport {
 /// the cache. Files that already match their SHA1 are skipped, so running this
 /// again after a dropped connection only fetches what is missing.
 pub fn sync(paths: &LauncherPaths, version_input: &str, workers: usize) -> Result<SyncReport> {
+    sync_with_progress(paths, version_input, workers, &|_| {})
+}
+
+/// Like [`sync`], and reports each long step to `progress` before it starts.
+/// The callback runs on the calling thread only.
+pub fn sync_with_progress(
+    paths: &LauncherPaths,
+    version_input: &str,
+    workers: usize,
+    progress: &dyn Fn(&str),
+) -> Result<SyncReport> {
     paths.ensure()?;
     let downloader = Downloader::with_workers(workers)?;
 
@@ -71,6 +82,7 @@ pub fn sync(paths: &LauncherPaths, version_input: &str, workers: usize) -> Resul
         version: version_id.clone(),
         ..Default::default()
     };
+    progress(&format!("{version_id}: version details"));
 
     // Version metadata JSON.
     let version_json_path = paths.version_json(&version_id);
@@ -107,6 +119,7 @@ pub fn sync(paths: &LauncherPaths, version_input: &str, workers: usize) -> Resul
                 .with_size(library.size)
         })
         .collect();
+    progress(&format!("{version_id}: {} libraries", library_tasks.len()));
     let library_report = downloader.ensure_batch(&library_tasks, "libraries")?;
     report.merge(library_report);
 
@@ -133,6 +146,7 @@ pub fn sync(paths: &LauncherPaths, version_input: &str, workers: usize) -> Resul
                 .with_size(size),
         );
     }
+    progress(&format!("{version_id}: {} asset files", asset_tasks.len()));
     let asset_report = downloader.ensure_batch(&asset_tasks, "assets")?;
     report.merge(asset_report);
 
@@ -207,6 +221,31 @@ pub fn list_cached(paths: &LauncherPaths) -> Result<Vec<CachedVersion>> {
         });
     }
     Ok(versions)
+}
+
+/// One row of the Mojang version list, as shown by the window.
+#[derive(Debug, Clone)]
+pub struct RemoteVersion {
+    pub id: String,
+    pub kind: String,
+    pub release_time: Option<String>,
+}
+
+/// Fetch the Mojang version manifest so the user can pick versions to install.
+/// This is a network call; run it while online.
+pub fn remote_version_list() -> Result<Vec<RemoteVersion>> {
+    let downloader = Downloader::new()?;
+    let manifest: VersionManifest =
+        serde_json::from_slice(&downloader.get_bytes(VERSION_MANIFEST_URL)?)?;
+    Ok(manifest
+        .versions
+        .into_iter()
+        .map(|version| RemoteVersion {
+            id: version.id,
+            kind: version.kind,
+            release_time: version.release_time,
+        })
+        .collect())
 }
 
 /// Values for one launch request.

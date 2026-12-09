@@ -5,6 +5,10 @@ edition = "2024"
 description = "Offline-first Minecraft: Java Edition launcher"
 autobins = false
 
+# Own workspace root: an unrelated workspace in the home directory must not
+# pull this project in.
+[workspace]
+
 [[bin]]
 name = "mc-offline"
 path = "src/main.rs"

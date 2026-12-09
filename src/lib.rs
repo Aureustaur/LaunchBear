@@ -287,6 +287,214 @@ pub fn materialize_virtual_assets(
     Ok(written)
 }
 
+/// What an import from an old Minecraft folder did.
+#[derive(Debug, Clone, Default)]
+pub struct ImportReport {
+    pub source: PathBuf,
+    pub username: Option<String>,
+    pub options: bool,
+    pub servers: bool,
+    pub saves: usize,
+    pub resource_packs: usize,
+    pub shader_packs: usize,
+    pub mods: usize,
+    pub config: usize,
+    pub skipped: usize,
+}
+
+/// The usual Minecraft folder of this system, when it exists.
+pub fn find_minecraft_dir() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME");
+    let candidates: Vec<PathBuf> = if cfg!(windows) {
+        std::env::var_os("APPDATA")
+            .map(|dir| vec![PathBuf::from(dir).join(".minecraft")])
+            .unwrap_or_default()
+    } else if cfg!(target_os = "macos") {
+        home.map(|home| vec![PathBuf::from(home).join("Library/Application Support/minecraft")])
+            .unwrap_or_default()
+    } else {
+        home.map(|home| vec![PathBuf::from(home).join(".minecraft")])
+            .unwrap_or_default()
+    };
+    candidates.into_iter().find(|dir| dir.is_dir())
+}
+
+/// Copy name, options, worlds, servers and packs from an old Minecraft
+/// folder into the game folder. Existing files stay, so a second import only
+/// adds what is new.
+pub fn import_minecraft_data(source: &Path, game_dir: &Path) -> Result<ImportReport> {
+    if !source.is_dir() {
+        return Err(LauncherError::Other(format!(
+            "{} is not a folder",
+            source.display()
+        )));
+    }
+    fs::create_dir_all(game_dir)?;
+    let mut report = ImportReport {
+        source: source.to_path_buf(),
+        ..Default::default()
+    };
+
+    // The player name lives in launcher_accounts.json, next to the tokens.
+    // Only the name is read; no account data is copied.
+    if let Ok(bytes) = fs::read(source.join("launcher_accounts.json")) {
+        if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+            report.username = account_name(&value);
+        }
+    }
+
+    report.options =
+        copy_file_if_absent(&source.join("options.txt"), &game_dir.join("options.txt"))?;
+    report.servers =
+        copy_file_if_absent(&source.join("servers.dat"), &game_dir.join("servers.dat"))?;
+
+    let (saves, skipped_saves) = copy_child_dirs(&source.join("saves"), &game_dir.join("saves"))?;
+    report.saves = saves;
+    report.skipped += skipped_saves;
+
+    let (packs, skipped_packs) = copy_child_files(
+        &source.join("resourcepacks"),
+        &game_dir.join("resourcepacks"),
+    )?;
+    report.resource_packs = packs;
+    report.skipped += skipped_packs;
+
+    let (shaders, skipped_shaders) =
+        copy_child_files(&source.join("shaderpacks"), &game_dir.join("shaderpacks"))?;
+    report.shader_packs = shaders;
+    report.skipped += skipped_shaders;
+
+    // Mods and their settings are copied too, but plain Minecraft does not
+    // load them. They need Fabric, Forge or a similar loader.
+    let (mods, skipped_mods) = copy_children(&source.join("mods"), &game_dir.join("mods"))?;
+    report.mods = mods;
+    report.skipped += skipped_mods;
+
+    let (config, skipped_config) = copy_children(&source.join("config"), &game_dir.join("config"))?;
+    report.config = config;
+    report.skipped += skipped_config;
+
+    Ok(report)
+}
+
+fn account_name(value: &serde_json::Value) -> Option<String> {
+    let accounts = value.get("accounts")?.as_object()?;
+    let selected = value
+        .get("selectedUser")
+        .and_then(|user| user.get("account"))
+        .and_then(|account| account.as_str());
+    let ordered: Vec<&serde_json::Value> = match selected.and_then(|id| accounts.get(id)) {
+        Some(account) => vec![account],
+        None => accounts.values().collect(),
+    };
+    for account in ordered {
+        let Some(profiles) = account.get("profiles").and_then(|list| list.as_object()) else {
+            continue;
+        };
+        for profile in profiles.values() {
+            if let Some(name) = profile.get("name").and_then(|name| name.as_str()) {
+                if !name.is_empty() {
+                    return Some(name.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn copy_file_if_absent(from: &Path, to: &Path) -> Result<bool> {
+    if !from.is_file() || to.exists() {
+        return Ok(false);
+    }
+    if let Some(parent) = to.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::copy(from, to)?;
+    Ok(true)
+}
+
+fn copy_child_dirs(from: &Path, to: &Path) -> Result<(usize, usize)> {
+    let Ok(entries) = fs::read_dir(from) else {
+        return Ok((0, 0));
+    };
+    fs::create_dir_all(to)?;
+    let mut copied = 0usize;
+    let mut skipped = 0usize;
+    for entry in entries.filter_map(|entry| entry.ok()) {
+        if !entry.path().is_dir() {
+            continue;
+        }
+        let target = to.join(entry.file_name());
+        if target.exists() {
+            skipped += 1;
+            continue;
+        }
+        copy_tree(&entry.path(), &target)?;
+        copied += 1;
+    }
+    Ok((copied, skipped))
+}
+
+/// Copy every file and folder of one folder, skipping names that exist.
+fn copy_children(from: &Path, to: &Path) -> Result<(usize, usize)> {
+    let Ok(entries) = fs::read_dir(from) else {
+        return Ok((0, 0));
+    };
+    fs::create_dir_all(to)?;
+    let mut copied = 0usize;
+    let mut skipped = 0usize;
+    for entry in entries.filter_map(|entry| entry.ok()) {
+        let target = to.join(entry.file_name());
+        if target.exists() {
+            skipped += 1;
+            continue;
+        }
+        if entry.path().is_dir() {
+            copy_tree(&entry.path(), &target)?;
+        } else {
+            fs::copy(entry.path(), target)?;
+        }
+        copied += 1;
+    }
+    Ok((copied, skipped))
+}
+
+fn copy_tree(from: &Path, to: &Path) -> Result<()> {
+    fs::create_dir_all(to)?;
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        let target = to.join(entry.file_name());
+        if entry.path().is_dir() {
+            copy_tree(&entry.path(), &target)?;
+        } else {
+            fs::copy(entry.path(), target)?;
+        }
+    }
+    Ok(())
+}
+
+fn copy_child_files(from: &Path, to: &Path) -> Result<(usize, usize)> {
+    let Ok(entries) = fs::read_dir(from) else {
+        return Ok((0, 0));
+    };
+    fs::create_dir_all(to)?;
+    let mut copied = 0usize;
+    let mut skipped = 0usize;
+    for entry in entries.filter_map(|entry| entry.ok()) {
+        if !entry.path().is_file() {
+            continue;
+        }
+        let target = to.join(entry.file_name());
+        if target.exists() {
+            skipped += 1;
+            continue;
+        }
+        fs::copy(entry.path(), target)?;
+        copied += 1;
+    }
+    Ok((copied, skipped))
+}
+
 /// A Java runtime in the cache, with the space it takes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JavaRuntime {
@@ -621,6 +829,53 @@ mod tests {
         for bad in ["", "..", ".", "../1.21.4", "a/b", "a\\b", "/etc", ".hidden"] {
             assert!(!is_valid_version_id(bad), "{bad} should be invalid");
         }
+    }
+
+    #[test]
+    fn import_copies_name_and_data_once() {
+        let paths = temp_paths("import");
+        paths.ensure().unwrap();
+        let source = paths.data_dir().join("old-minecraft");
+        fs::create_dir_all(source.join("saves/World One")).unwrap();
+        fs::write(source.join("saves/World One/level.dat"), b"level").unwrap();
+        fs::create_dir_all(source.join("resourcepacks")).unwrap();
+        fs::write(source.join("resourcepacks/pack.zip"), b"zip").unwrap();
+        fs::create_dir_all(source.join("mods")).unwrap();
+        fs::write(source.join("mods/jei.jar"), b"jar").unwrap();
+        fs::create_dir_all(source.join("config/jei")).unwrap();
+        fs::write(source.join("config/jei/jei.toml"), b"x").unwrap();
+        fs::write(source.join("options.txt"), b"fov:0.5\n").unwrap();
+        fs::write(source.join("servers.dat"), b"servers").unwrap();
+        fs::write(
+            source.join("launcher_accounts.json"),
+            r#"{"accounts":{"acc1":{"profiles":{"p1":{"name":"Bear"}}}}}"#,
+        )
+        .unwrap();
+
+        let game = paths.data_dir().join("game");
+        let report = import_minecraft_data(&source, &game).unwrap();
+        assert_eq!(report.username.as_deref(), Some("Bear"));
+        assert_eq!(report.saves, 1);
+        assert_eq!(report.resource_packs, 1);
+        assert_eq!(report.mods, 1);
+        assert_eq!(report.config, 1);
+        assert!(report.options && report.servers);
+        assert!(game.join("mods/jei.jar").is_file());
+        assert!(game.join("config/jei/jei.toml").is_file());
+        assert!(game.join("saves/World One/level.dat").is_file());
+        assert_eq!(fs::read(game.join("options.txt")).unwrap(), b"fov:0.5\n");
+
+        // A second import keeps the local files and skips what is there.
+        fs::write(game.join("options.txt"), b"fov:1.0\n").unwrap();
+        let again = import_minecraft_data(&source, &game).unwrap();
+        assert_eq!(again.saves, 0);
+        assert_eq!(
+            again.skipped, 4,
+            "the world, the pack, the mod and the config are already there"
+        );
+        assert!(!again.options);
+        assert_eq!(fs::read(game.join("options.txt")).unwrap(), b"fov:1.0\n");
+        let _ = fs::remove_dir_all(paths.data_dir());
     }
 
     #[test]

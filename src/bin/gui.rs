@@ -12,9 +12,10 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 use mc_offline_launcher::config::{LauncherConfig, LauncherPaths};
 use mc_offline_launcher::{
-    CachedVersion, JavaRuntime, LEGACY_JAVA_MAJOR, LaunchRequest, RemoteVersion, build_launch_plan,
-    choose_java, list_cached, list_java_runtimes, remote_version_list, remove_unused_java,
-    remove_version, sync_with_progress,
+    CachedVersion, ImportReport, JavaRuntime, LEGACY_JAVA_MAJOR, LaunchRequest, RemoteVersion,
+    build_launch_plan, choose_java, find_minecraft_dir, import_minecraft_data, list_cached,
+    list_java_runtimes, remote_version_list, remove_unused_java, remove_version,
+    sync_with_progress,
 };
 
 /// The logo is compiled into the binary, so the window needs no extra file.
@@ -88,6 +89,8 @@ struct GuiApp {
     info: Option<String>,
     java_runtimes: Vec<JavaRuntime>,
     needed_majors: HashSet<u32>,
+    importing: bool,
+    import_rx: Option<Receiver<Result<ImportReport, String>>>,
 }
 
 /// Dropdown text for one cached version.
@@ -156,6 +159,8 @@ impl GuiApp {
             info: None,
             java_runtimes: Vec::new(),
             needed_majors: HashSet::new(),
+            importing: false,
+            import_rx: None,
         };
         app.refresh_versions();
         app.load_remote();
@@ -453,6 +458,77 @@ impl GuiApp {
         }
     }
 
+    /// Copy name, options, worlds, servers, packs, mods and config from the
+    /// old Minecraft folder. This reads local files only.
+    fn start_import(&mut self) {
+        if self.importing {
+            return;
+        }
+        let Some(source) = find_minecraft_dir() else {
+            self.info = Some("No .minecraft folder found on this computer.".to_string());
+            return;
+        };
+        let game_dir = self.paths.data_dir().join("game");
+        let (sender, receiver) = channel();
+        self.importing = true;
+        self.info = Some(format!("Importing from {} ...", source.display()));
+        std::thread::spawn(move || {
+            let _ = sender
+                .send(import_minecraft_data(&source, &game_dir).map_err(|err| err.to_string()));
+        });
+        self.import_rx = Some(receiver);
+    }
+
+    fn poll_import(&mut self) {
+        let Some(receiver) = &self.import_rx else {
+            return;
+        };
+        match receiver.try_recv() {
+            Ok(Ok(report)) => {
+                let mut note = format!(
+                    "Imported from {}: {} world(s), {} resource pack(s), {} shader pack(s), \
+                     {} mod(s), {} config item(s){}.",
+                    report.source.display(),
+                    report.saves,
+                    report.resource_packs,
+                    report.shader_packs,
+                    report.mods,
+                    report.config,
+                    if report.options { ", options.txt" } else { "" }
+                );
+                if report.mods > 0 {
+                    note.push_str(
+                        " Plain Minecraft does not load mods; they need Fabric or Forge.",
+                    );
+                }
+                if report.skipped > 0 {
+                    note.push_str(&format!(" {} item(s) already there.", report.skipped));
+                }
+                if let Some(name) = report.username {
+                    note.push_str(&format!(" Player name: {name}."));
+                    self.username = name.clone();
+                    self.config.username = name;
+                    let _ = self.paths.save_config(&self.config);
+                }
+                self.info = Some(note);
+                self.importing = false;
+                self.import_rx = None;
+                self.refresh_versions();
+            }
+            Ok(Err(message)) => {
+                self.info = Some(format!("Import failed: {message}"));
+                self.importing = false;
+                self.import_rx = None;
+            }
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => {
+                self.info = Some("Import stopped unexpectedly.".to_string());
+                self.importing = false;
+                self.import_rx = None;
+            }
+        }
+    }
+
     fn play_tab(&mut self, ui: &mut egui::Ui) {
         ui.label("Start a version from the local cache. No network needed.");
         ui.add_space(8.0);
@@ -502,10 +578,10 @@ impl GuiApp {
                 });
                 ui.end_row();
 
-                ui.label("Server IP");
+                ui.label("Server (optional)");
                 ui.add(
                     egui::TextEdit::singleline(&mut self.server_text)
-                        .hint_text("empty = no auto-connect")
+                        .hint_text("auto-join on start; empty = normal start")
                         .desired_width(f32::INFINITY),
                 );
                 ui.end_row();
@@ -545,6 +621,21 @@ impl GuiApp {
                 .clicked()
             {
                 remove_requested = true;
+            }
+            let import_hint = find_minecraft_dir()
+                .map(|dir| {
+                    format!(
+                        "Copy name, options, worlds, packs, mods and config from {}",
+                        dir.display()
+                    )
+                })
+                .unwrap_or_else(|| "No .minecraft folder found on this computer".to_string());
+            if ui
+                .add_enabled(!self.importing, egui::Button::new("Import from .minecraft"))
+                .on_hover_text(import_hint)
+                .clicked()
+            {
+                self.start_import();
             }
         });
         if remove_requested {
@@ -607,6 +698,11 @@ impl GuiApp {
         if ui.add_enabled(self.can_play(), button).clicked() {
             self.play();
         }
+        ui.label(
+            egui::RichText::new("Starts from the local cache. No account, no internet.")
+                .small()
+                .weak(),
+        );
 
         ui.add_space(8.0);
         match &self.status {
@@ -864,6 +960,7 @@ impl eframe::App for GuiApp {
         self.poll_game();
         self.poll_remote();
         self.poll_install();
+        self.poll_import();
 
         if self.game.is_some() {
             // Minecraft runs for a long time; poll its exit code slowly.

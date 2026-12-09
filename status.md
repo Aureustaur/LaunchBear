@@ -59,6 +59,18 @@ modern version, an old version, and a real server.
 - `remove --version 1.20.1` deleted the folder and cleared `default_version`.
   A path such as `../config.toml` is refused. `remove --partial` deleted a
   half download.
+- **Play tab text and import**: the server field is labelled `Server
+  (optional)` with `auto-join on start; empty = normal start`, a line under
+  the Play button reads `Starts from the local cache. No account, no
+  internet.`, and `Import from .minecraft` copies name, options, worlds,
+  servers and packs without overwriting. Checked headless with a fake home:
+  the username changed to `Bear`, the note read `Imported from
+  /tmp/fake-home/.minecraft: 1 world(s), 1 resource pack(s), 0 shader
+  pack(s), options.txt. Player name: Bear.`, the files landed under `game/`,
+  and a second press said `2 item(s) already there.` With `mods/jei.jar` and
+  `config/jei/jei.toml` in the fake home, the note read `1 mod(s), 1 config
+  item(s)` and added `Plain Minecraft does not load mods; they need Fabric or
+  Forge.`; both folders landed under `game/`.
 - In the Install list, `26.4` showed a checked box with `- installed`.
   Unchecking it changed the line to `- will be removed` and made
   **Remove 1 version** active; the press reported

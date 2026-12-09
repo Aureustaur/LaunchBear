@@ -51,11 +51,21 @@ The cache is `~/.local/share/mc-offline-launcher` on Linux. Set
 
 Start it with `mc-offline-gui` or from the menu entry.
 
-- **Play** tab: user name, version, server address and port, and the
-  **Play Offline** button. **Save as default** keeps the version in
-  `config.toml`. **Remove version** deletes the selected version after a second
-  click. **Disk use** lists every cached version and Java runtime with its
-  size, marks a runtime that no version needs, and shows the total.
+- **Play** tab: user name, version, and the **Play Offline** button. Under the
+  button a line says the game starts from the local cache, with no account and
+  no internet. **Save as default** keeps the version in `config.toml`.
+  **Remove version** deletes the selected version after a second click.
+  **Disk use** lists every cached version and Java runtime with its size, marks
+  a runtime that no version needs, and shows the total.
+- **Server (optional)** and **Port** fields: they only join that server as the
+  game starts. Leave them empty and use the in-game Multiplayer screen.
+- **Import from .minecraft** copies your player name, `options.txt`, worlds,
+  servers, resource packs, shader packs, `mods/` and `config/` from the usual
+  Minecraft folder. Plain Minecraft does not load mods, so the note says they
+  need Fabric or Forge.
+  Files already in the game folder stay, so a second import only adds new
+  items. A skin does not come across: offline Minecraft shows the default skin
+  for the name.
 - **Install versions** tab: the Mojang list with a date and an installed
   marker. Installed versions show a checked box. Check the ones you want and
   press **Install**. Uncheck an installed version, then press **Remove**, to

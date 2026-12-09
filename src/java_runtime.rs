@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 use crate::config::LauncherPaths;
 use crate::downloader::{DownloadTask, Downloader};
 use crate::error::{LauncherError, Result};
-use crate::launcher::java_major_version;
+use crate::launcher::{forget_java_version, java_major_version};
 
 /// One entry of the Adoptium "latest assets" answer.
 #[derive(Debug, Deserialize)]
@@ -114,6 +114,20 @@ pub fn ensure_java_runtime(
     major: u32,
     progress: &dyn Fn(&str),
 ) -> Result<String> {
+    let (link, checksum, size) = fetch_package(major)?;
+    install_java_runtime(paths, major, &link, checksum.as_deref(), size, progress)
+}
+
+/// Replace a bad cached copy with the archive at `link`, then unpack it. Split
+/// from `ensure_java_runtime` so a test can serve the archive itself.
+fn install_java_runtime(
+    paths: &LauncherPaths,
+    major: u32,
+    link: &str,
+    checksum: Option<&str>,
+    size: Option<u64>,
+    progress: &dyn Fn(&str),
+) -> Result<String> {
     if let Some(cached) = cached_java(paths, major) {
         if java_major_version(&cached) == Some(major) {
             return Ok(cached);
@@ -123,18 +137,17 @@ pub fn ensure_java_runtime(
     }
 
     fs::create_dir_all(paths.java_dir())?;
-    let (link, checksum, size) = fetch_package(major)?;
-    progress(&format!("Java {major}: downloading {}", file_name(&link)));
+    progress(&format!("Java {major}: downloading {}", file_name(link)));
 
     let archive = paths
         .java_dir()
         .join(format!("temurin-{major}.{}", archive_extension()));
     if !archive.is_file() {
-        let task = DownloadTask::new(link, &archive).with_size(size);
+        let task = DownloadTask::new(link.to_string(), &archive).with_size(size);
         Downloader::new()?.ensure(&task, None)?;
     }
 
-    if let Some(expected) = &checksum {
+    if let Some(expected) = checksum {
         let actual = sha256_file(&archive)?;
         if !actual.eq_ignore_ascii_case(expected) {
             let _ = fs::remove_file(&archive);
@@ -148,13 +161,18 @@ pub fn ensure_java_runtime(
     let java = unpack_archive(&archive, &paths.java_runtime_dir(major))?;
     let _ = fs::remove_file(&archive);
 
-    if java_major_version(&java.display().to_string()) != Some(major) {
+    // The new copy can sit at the path of the old, broken one, so drop the
+    // old answer and ask again. This is the one place that matters: nothing
+    // reads the version between the replace and this check.
+    let java = java.display().to_string();
+    forget_java_version(&java);
+    if java_major_version(&java) != Some(major) {
         return Err(LauncherError::JavaRuntime(format!(
             "the unpacked Java does not report version {major}"
         )));
     }
-    progress(&format!("Java {major}: ready at {java:?}"));
-    Ok(java.display().to_string())
+    progress(&format!("Java {major}: ready at {java}"));
+    Ok(java)
 }
 
 fn file_name(url: &str) -> String {
@@ -318,5 +336,88 @@ mod tests {
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
         let _ = fs::remove_file(&path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_broken_cached_java_is_replaced_and_read_again() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "mc-offline-java-replace-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let paths = LauncherPaths::new(dir.join("data"));
+
+        // A cached runtime whose `java` cannot start.
+        let broken = paths.java_runtime_bin(21);
+        fs::create_dir_all(broken.parent().unwrap()).unwrap();
+        fs::write(&broken, "#!/bin/sh\nexit 1\n").unwrap();
+        fs::set_permissions(&broken, fs::Permissions::from_mode(0o755)).unwrap();
+        let broken = broken.display().to_string();
+        // The run reads the broken copy before the replace, so its failed
+        // answer sits in the cache. Without the forget after the unpack the
+        // new copy at the same path would keep that answer.
+        assert_eq!(java_major_version(&broken), None);
+
+        // An archive that holds a working `java`.
+        let mut archive_bytes = Vec::new();
+        {
+            let encoder = GzEncoder::new(&mut archive_bytes, Compression::fast());
+            let mut builder = tar::Builder::new(encoder);
+            let script = b"#!/bin/sh\necho 'openjdk version \"21.0.1\" 2023-10-17' 1>&2\n";
+            let mut header = tar::Header::new_gnu();
+            header.set_size(script.len() as u64);
+            header.set_mode(0o755);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, "jdk-21/bin/java", &script[..])
+                .unwrap();
+            builder.into_inner().unwrap().finish().unwrap();
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let body = archive_bytes.clone();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buffer = [0u8; 4096];
+            let _ = stream.read(&mut buffer);
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(header.as_bytes());
+            let _ = stream.write_all(&body);
+            let _ = stream.flush();
+        });
+
+        let link = format!("http://127.0.0.1:{port}/jdk-21.tar.gz");
+        let java = install_java_runtime(
+            &paths,
+            21,
+            &link,
+            None,
+            Some(archive_bytes.len() as u64),
+            &|_| {},
+        )
+        .unwrap();
+        server.join().unwrap();
+
+        assert_eq!(java, broken, "the new copy sits at the old path");
+        assert_eq!(java_major_version(&java), Some(21));
+        assert!(
+            !paths
+                .java_dir()
+                .join(format!("temurin-21.{}", archive_extension()))
+                .exists(),
+            "the archive is removed after unpacking"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

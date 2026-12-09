@@ -279,7 +279,7 @@ fn run_launch(
             request.java = choice.java.clone();
             plan = build_launch_plan(paths, &request)?;
         }
-        if let Some(note) = choose_java(paths, &plan.java, plan.expected_java_major).note() {
+        if let Some(note) = choice.note() {
             eprintln!("warning: {note}");
             eprintln!(
                 "Run `mc-offline sync --version {}` while online to fetch a Java {required} into the cache.",

@@ -1,9 +1,11 @@
 //! Offline launch: offline UUID, classpath, argument building and process
 //! spawn. This module must never make a network request.
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Mutex, OnceLock};
 
 use crate::config::LauncherPaths;
 use crate::error::{LauncherError, Result};
@@ -295,15 +297,44 @@ pub fn build_plan(
     })
 }
 
-/// Major version of the local java, from `java -version`.
+/// Results of `java -version` for this run, so one launch starts each java
+/// program only once even when several folders hold a copy.
+fn java_version_cache() -> &'static Mutex<HashMap<String, Option<u32>>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, Option<u32>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Major version of the local java, from `java -version`. The answer, good or
+/// bad, is kept for the rest of this run. No lock is held while java runs.
 pub fn java_major_version(java: &str) -> Option<u32> {
-    let output = Command::new(java).arg("-version").output().ok()?;
-    let text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stderr),
-        String::from_utf8_lossy(&output.stdout)
-    );
-    parse_java_version(&text)
+    if let Ok(cache) = java_version_cache().lock()
+        && let Some(cached) = cache.get(java)
+    {
+        return *cached;
+    }
+    let found = Command::new(java)
+        .arg("-version")
+        .output()
+        .ok()
+        .and_then(|output| {
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stderr),
+                String::from_utf8_lossy(&output.stdout)
+            );
+            parse_java_version(&text)
+        });
+    if let Ok(mut cache) = java_version_cache().lock() {
+        cache.insert(java.to_string(), found);
+    }
+    found
+}
+
+/// Forget one answer, for a java program that was replaced at the same path.
+pub fn forget_java_version(java: &str) {
+    if let Ok(mut cache) = java_version_cache().lock() {
+        cache.remove(java);
+    }
 }
 
 pub fn parse_java_version(text: &str) -> Option<u32> {
@@ -666,6 +697,64 @@ mod tests {
         );
         assert_eq!(parse_java_version("java version \"1.8.0_412\""), Some(8));
         assert_eq!(parse_java_version("no version here"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn java_version_is_probed_once_per_run() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("mc-offline-java-cache-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("calls");
+        let script = dir.join("java");
+        fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho call >> {}\necho 'openjdk version \"21.0.1\" 2023-10-17' 1>&2\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let path = script.display().to_string();
+        assert_eq!(java_major_version(&path), Some(21));
+        assert_eq!(java_major_version(&path), Some(21));
+        let calls = fs::read_to_string(&log).unwrap().lines().count();
+        assert_eq!(calls, 1, "`java -version` must run only once per run");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_replaced_java_is_probed_again() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("mc-offline-java-forget-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("java");
+        let write_script = |body: &str| {
+            fs::write(&script, body).unwrap();
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        };
+
+        // A broken copy reports nothing.
+        write_script("#!/bin/sh\nexit 1\n");
+        let path = script.display().to_string();
+        assert_eq!(java_major_version(&path), None);
+
+        // A good copy at the same path keeps the old answer until the run
+        // forgets it, which `ensure_java_runtime` does after an unpack.
+        write_script("#!/bin/sh\necho 'openjdk version \"21.0.1\" 2023-10-17' 1>&2\n");
+        assert_eq!(java_major_version(&path), None);
+        forget_java_version(&path);
+        assert_eq!(java_major_version(&path), Some(21));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     fn has_pair(args: &[String], key: &str, value: &str) -> bool {

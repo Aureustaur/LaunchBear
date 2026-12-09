@@ -128,6 +128,23 @@ off while a game runs, like the Install tab buttons.
 - `cargo clippy --all-targets` reports no warnings. The collapsible `if`
   blocks, the empty format strings and the loop counter in `versions` are
   gone; `versions --limit N` still prints N rows.
+- `java -version` is read once for each java program in a run, and the answer
+  is kept in memory. The old code started every java in `$JAVA_HOME`,
+  `/usr/lib/jvm` and `/opt` again on each look, and `launch` looked twice. A
+  test starts a script named `java` that logs each call and checks it runs
+  once. On this machine a `--dry-run` that needs the scan takes about 136 ms;
+  with the cached Java 21 already chosen it takes about 38 ms.
+- A remembered answer is dropped when a java program is replaced. `sync`
+  removes a broken cached Java, unpacks a new copy at the same path and asks
+  its version again, so the failed answer from the old file is not reused. A
+  test writes a broken `java`, then a good one at the same path, and checks
+  the new answer arrives after `forget_java_version`.
+- A second test runs the whole replace path with no network: the cache holds a
+  broken `java`, a local HTTP server on `127.0.0.1` serves a small tar.gz with
+  a working `java`, and `install_java_runtime` is called with that link. The
+  test checks that the new copy sits at the old path and reports Java 21.
+  With the `forget_java_version` line removed, that test fails with `the
+  unpacked Java does not report version 21`.
 
 ### Git
 

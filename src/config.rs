@@ -7,7 +7,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{LauncherError, Result};
 
-pub const APP_DIR_NAME: &str = "mc-offline-launcher";
+pub const APP_DIR_NAME: &str = "launchbear";
+/// Folder name from before the app took the LaunchBear name. It is moved to
+/// [`APP_DIR_NAME`] once, so installed versions stay usable.
+pub const OLD_APP_DIR_NAME: &str = "mc-offline-launcher";
 pub const DATA_DIR_ENV: &str = "MC_OFFLINE_DATA_DIR";
 
 /// Saved user profile, written to `<data-dir>/config.toml`.
@@ -64,7 +67,7 @@ impl LauncherPaths {
         {
             return Ok(PathBuf::from(dir));
         }
-        Ok(base_data_dir()?.join(APP_DIR_NAME))
+        Ok(migrate_data_dir(&base_data_dir()?))
     }
 
     pub fn data_dir(&self) -> &Path {
@@ -182,6 +185,22 @@ impl LauncherPaths {
     }
 }
 
+/// Use `<base>/launchbear`, and move the old `<base>/mc-offline-launcher`
+/// folder there when the new one does not exist yet. A failed move keeps the
+/// old folder in use, so the cache is never lost.
+fn migrate_data_dir(base: &Path) -> PathBuf {
+    let new = base.join(APP_DIR_NAME);
+    let old = base.join(OLD_APP_DIR_NAME);
+    if !new.exists() && old.is_dir() {
+        match fs::rename(&old, &new) {
+            Ok(()) => {}
+            // Rename fails across file systems; keep the old folder then.
+            Err(_) => return old,
+        }
+    }
+    new
+}
+
 fn base_data_dir() -> Result<PathBuf> {
     #[cfg(target_os = "windows")]
     {
@@ -211,5 +230,61 @@ fn base_data_dir() -> Result<PathBuf> {
         }
         let home = std::env::var_os("HOME").ok_or(LauncherError::NoDataDir)?;
         Ok(PathBuf::from(home).join(".local").join("share"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_base(tag: &str) -> PathBuf {
+        let base = std::env::temp_dir().join(format!(
+            "launchbear-dir-{tag}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        base
+    }
+
+    #[test]
+    fn the_old_folder_moves_to_the_new_name() {
+        let base = temp_base("move");
+        let old = base.join(OLD_APP_DIR_NAME);
+        fs::create_dir_all(old.join("versions/1.21.4")).unwrap();
+        fs::write(old.join("versions/1.21.4/1.21.4.jar"), b"jar").unwrap();
+        fs::write(old.join("config.toml"), b"username = \"Bear\"\n").unwrap();
+
+        let chosen = migrate_data_dir(&base);
+        assert_eq!(chosen, base.join(APP_DIR_NAME));
+        assert!(chosen.join("versions/1.21.4/1.21.4.jar").is_file());
+        assert!(chosen.join("config.toml").is_file());
+        assert!(!old.exists(), "the old folder is gone after the move");
+
+        // A second start keeps the new folder as it is.
+        fs::write(chosen.join("marker"), b"x").unwrap();
+        assert_eq!(migrate_data_dir(&base), chosen);
+        assert!(chosen.join("marker").is_file());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_existing_new_folder_is_not_replaced() {
+        let base = temp_base("both");
+        let old = base.join(OLD_APP_DIR_NAME);
+        let new = base.join(APP_DIR_NAME);
+        fs::create_dir_all(&old).unwrap();
+        fs::create_dir_all(&new).unwrap();
+        fs::write(old.join("old.txt"), b"old").unwrap();
+        fs::write(new.join("new.txt"), b"new").unwrap();
+
+        assert_eq!(migrate_data_dir(&base), new);
+        assert!(new.join("new.txt").is_file());
+        assert!(
+            old.join("old.txt").is_file(),
+            "the old folder stays untouched"
+        );
+        let _ = fs::remove_dir_all(&base);
     }
 }

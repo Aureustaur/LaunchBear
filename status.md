@@ -93,7 +93,8 @@ modern version, an old version, and a real server.
   into `target/release/`.
 - Window entry: `~/.local/share/applications/launchbear.desktop`.
 - Icon: `~/.local/share/icons/hicolor/256x256/apps/launchbear.png`.
-- Cache: `~/.local/share/mc-offline-launcher`, with `1.21.4` in it.
+- Cache: `~/.local/share/launchbear`. The old `mc-offline-launcher` folder is
+  moved there once on the first start, so installed versions stay.
 
 ### Review fixes
 

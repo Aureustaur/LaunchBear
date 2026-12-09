@@ -52,8 +52,10 @@ mc-offline config --username Steve --default-version 1.21.4
 mc-offline versions | grep partial  # find half downloads
 ```
 
-The cache is `~/.local/share/mc-offline-launcher` on Linux. Set
-`--data-dir <DIR>` or `$MC_OFFLINE_DATA_DIR` to use another folder.
+The cache is `~/.local/share/launchbear` on Linux. On the first start after
+this rename, a cache in the old `~/.local/share/mc-offline-launcher` folder is
+moved there, so installed versions stay. Set `--data-dir <DIR>` or
+`$MC_OFFLINE_DATA_DIR` to use another folder.
 
 ## Window
 

@@ -1,8 +1,9 @@
 //! Desktop window for LaunchBear.
 //!
-//! Two tabs: **Play** starts a version from the local cache, **Install** fetches
-//! the Mojang version list and downloads the versions you pick. Only the
-//! Install tab uses the network.
+//! Three tabs: **Play** starts a version from the local cache, **Install**
+//! fetches the Mojang version list and downloads the versions you pick, and
+//! **Settings** holds launcher settings. The Install tab always uses the
+//! network; the update check does only when the user turns it on.
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -13,10 +14,11 @@ use eframe::egui;
 use mc_offline_launcher::config::{LauncherConfig, LauncherPaths};
 use mc_offline_launcher::{
     CachedVersion, ImportReport, JavaRuntime, LEGACY_JAVA_MAJOR, LaunchRequest, RemoteVersion,
-    build_launch_plan, choose_java, find_minecraft_dir, import_minecraft_data, list_cached,
-    list_java_runtimes, remote_version_list, remove_unused_java, remove_version,
-    sync_with_progress,
+    build_launch_plan, check_latest, choose_java, find_minecraft_dir, import_minecraft_data,
+    list_cached, list_java_runtimes, remote_version_list, remove_unused_java, remove_version,
+    sync_with_progress, update::current_version,
 };
+use mc_offline_launcher::update::UpdateCheck;
 
 /// The logo is compiled into the binary, so the window needs no extra file.
 const LOGO_JPEG: &[u8] = include_bytes!("../../LaunchBear_icon.jpeg");
@@ -44,6 +46,7 @@ enum Status {
 enum Tab {
     Play,
     Install,
+    Settings,
 }
 
 /// Messages from the install thread.
@@ -91,6 +94,12 @@ struct GuiApp {
     needed_majors: HashSet<u32>,
     importing: bool,
     import_rx: Option<Receiver<Result<ImportReport, String>>>,
+    update_busy: bool,
+    update_rx: Option<Receiver<Result<Option<UpdateCheck>, String>>>,
+    /// The last answer of the update check, if there was one.
+    update_result: Option<Result<Option<UpdateCheck>, String>>,
+    /// A newer release, when the last check found one.
+    update_news: Option<UpdateCheck>,
 }
 
 /// Dropdown text for one cached version.
@@ -161,9 +170,16 @@ impl GuiApp {
             needed_majors: HashSet::new(),
             importing: false,
             import_rx: None,
+            update_busy: false,
+            update_rx: None,
+            update_result: None,
+            update_news: None,
         };
         app.refresh_versions();
         app.load_remote();
+        if app.config.check_updates {
+            app.start_update_check();
+        }
         app
     }
 
@@ -467,6 +483,44 @@ impl GuiApp {
 
     /// Copy name, options, worlds, servers, packs, mods and config from the
     /// old Minecraft folder. This reads local files only.
+    /// Ask GitHub for the newest launcher. Needs internet, and only runs when
+    /// the user turns the check on or presses the button.
+    fn start_update_check(&mut self) {
+        if self.update_busy {
+            return;
+        }
+        self.update_busy = true;
+        let (sender, receiver) = channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(check_latest().map_err(|err| err.to_string()));
+        });
+        self.update_rx = Some(receiver);
+    }
+
+    fn poll_update_check(&mut self) {
+        let Some(receiver) = self.update_rx.take() else {
+            return;
+        };
+        let mut keep = true;
+        match receiver.try_recv() {
+            Ok(answer) => {
+                self.update_news = answer.clone().unwrap_or(None);
+                self.update_result = Some(answer);
+                self.update_busy = false;
+                keep = false;
+            }
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => {
+                self.update_result = Some(Err("The update check stopped.".to_string()));
+                self.update_busy = false;
+                keep = false;
+            }
+        }
+        if keep {
+            self.update_rx = Some(receiver);
+        }
+    }
+
     fn start_import(&mut self) {
         if self.importing {
             return;
@@ -951,6 +1005,74 @@ impl GuiApp {
             ui.label(&self.install_status);
         }
     }
+
+    fn settings_tab(&mut self, ui: &mut egui::Ui) {
+        ui.label(egui::RichText::new("Launcher settings").strong());
+        ui.add_space(4.0);
+
+        let mut check = self.config.check_updates;
+        if ui
+            .checkbox(
+                &mut check,
+                "Look for a new launcher version when the window opens",
+            )
+            .on_hover_text(
+                "Reads the newest release on GitHub. Needs internet. Nothing about you or your \
+                 versions is sent.",
+            )
+            .changed()
+        {
+            self.config.check_updates = check;
+            let _ = self.paths.save_config(&self.config);
+        }
+        ui.label(
+            egui::RichText::new(format!("This is LaunchBear {}.", current_version()))
+                .small()
+                .weak(),
+        );
+
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(!self.update_busy, egui::Button::new("Check now"))
+                .on_hover_text("Ask GitHub for the newest release now")
+                .clicked()
+            {
+                self.start_update_check();
+            }
+            if self.update_busy {
+                ui.spinner();
+                ui.label("Asking GitHub ...");
+            }
+        });
+
+        ui.add_space(4.0);
+        match &self.update_result {
+            Some(Ok(Some(news))) => {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(format!("Version {} is out.", news.latest));
+                    ui.hyperlink_to("Open the release page", &news.url);
+                });
+            }
+            Some(Ok(None)) => {
+                ui.label(format!("{} is the newest version.", current_version()));
+            }
+            Some(Err(message)) => {
+                ui.label(
+                    egui::RichText::new(format!("The check failed: {message}"))
+                        .color(egui::Color32::from_rgb(220, 80, 80)),
+                );
+                ui.label(
+                    egui::RichText::new(
+                        "Stay offline and keep using this build; the game still starts.",
+                    )
+                    .small()
+                    .weak(),
+                );
+            }
+            None => {}
+        }
+    }
 }
 
 fn human_size(bytes: u64) -> String {
@@ -973,13 +1095,14 @@ impl eframe::App for GuiApp {
         self.poll_remote();
         self.poll_install();
         self.poll_import();
+        self.poll_update_check();
 
         if self.game.is_some() {
             // Minecraft runs for a long time; poll its exit code slowly.
             ctx.request_repaint_after(Duration::from_millis(250));
             return;
         }
-        if self.remote_loading || self.install_busy {
+        if self.remote_loading || self.install_busy || self.update_busy {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
         // Pick up new files after a sync, here or in another terminal.
@@ -1007,13 +1130,26 @@ impl eframe::App for GuiApp {
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut self.tab, Tab::Play, "Play");
                 ui.selectable_value(&mut self.tab, Tab::Install, "Install versions");
+                ui.selectable_value(&mut self.tab, Tab::Settings, "Settings");
             });
             ui.separator();
             ui.add_space(6.0);
 
+            if let Some(news) = &self.update_news {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        egui::RichText::new(format!("LaunchBear {} is out.", news.latest))
+                            .color(egui::Color32::from_rgb(130, 190, 130)),
+                    );
+                    ui.hyperlink_to("Open the release page", &news.url);
+                });
+                ui.add_space(4.0);
+            }
+
             match self.tab {
                 Tab::Play => self.play_tab(ui),
                 Tab::Install => self.install_tab(ui),
+                Tab::Settings => self.settings_tab(ui),
             }
         });
     }

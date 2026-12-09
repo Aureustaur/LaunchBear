@@ -53,9 +53,10 @@ The official launcher wants an account and a network connection every time. A LA
 - **One download, then offline:** `sync` fetches the version JSON, client jar, libraries and assets. `launch` reads only the cache.
 - **Java handled for you:** `sync` looks for a fitting Java in `$JAVA_HOME`, `/usr/lib/jvm` and `/opt`. When none fits, it downloads a Temurin JDK into the cache, checks the SHA256 and unpacks it. `launch` never downloads.
 - **Old versions work:** 1.5 and older, plus alpha and beta builds, get the old argument order, named asset files and a Java 8 runtime.
-- **Native window:** `eframe`/`egui` window with a Play tab, an Install tab with the Mojang version list, a disk-use list, and an import from an existing `.minecraft` folder.
+- **Native window:** `eframe`/`egui` window with a Play tab, an Install tab with the Mojang version list, a Settings tab, a disk-use list, and an import from an existing `.minecraft` folder.
+- **Optional update check:** the Settings tab can look for a new launcher release on GitHub when the window opens. It is off by default, so the window stays offline unless you turn it on.
 - **Safe cache handling:** every download is checked against its SHA1, a dropped connection resumes from the `.part` file, and `remove` deletes only the version folder. Shared libraries, assets and unused Java runtimes are cleaned up.
-- **No account, no telemetry:** the launcher makes no request during `launch`, and it sends no usage data at any time.
+- **No account, no telemetry:** the launcher makes no request during `launch`, and it sends no usage data at any time. The only other request is the GitHub release check, and only when you turn it on.
 
 ---
 
@@ -110,6 +111,7 @@ Start LaunchBear with `mc-offline-gui` or from the menu entry.
 - **Server (optional)** and **Port**: they only join that server as the game starts. Leave them empty and use the in-game Multiplayer screen.
 - **Import from .minecraft**: copies your player name, `options.txt`, worlds, servers, resource packs, shader packs, `mods/` and `config/`. Existing files stay. Plain Minecraft does not load mods, so the note says they need Fabric or Forge.
 - **Install versions** tab: the Mojang list with dates and installed markers. Installed versions start checked. Uncheck one and press **Remove** to delete it.
+- **Settings** tab: launcher settings. The checkbox **Look for a new launcher version when the window opens** turns the GitHub check on and is saved in `config.toml`. **Check now** runs the same check once. When a newer release is out, the window shows its version and a link above the tabs. When the check cannot reach GitHub, the window says so and the game still starts.
 
 ---
 
@@ -141,6 +143,8 @@ The cache is `~/.local/share/launchbear` on Linux. On the first start, a cache i
 
 `sync` is the only part that uses the network. A repeat run trusts a cached file when its size matches, and `--verify` checks the SHA1 of every file. `sync` also fetches a Java runtime when no local one fits.
 
+The window fetches the Mojang version list for the Install tab. It asks GitHub for the newest launchbear release only when the update check is on in Settings; that answer holds the tag and the page link, and nothing else is sent.
+
 `launch` reads local files only, uses the offline UUID that Mojang defines (`MD5("OfflinePlayer:<name>")`), and starts java with the classpath from the cache. The client still contacts the Mojang session servers for a moment and prints `Failed to verify authentication` in its own log; this is normal for an offline name.
 
 ---
@@ -153,6 +157,7 @@ The cache is `~/.local/share/launchbear` on Linux. On the first start, a cache i
 - **`src/launcher.rs`**: offline UUID, classpath, game arguments and the java process.
 - **`src/java_runtime.rs`**: Temurin JDK fetch, SHA256 check and unpack.
 - **`src/config.rs`**: data folder, cache paths and `config.toml`.
+- **`src/update.rs`**: the optional GitHub release check and the version compare.
 - **`src/main.rs`**: the `mc-offline` command line.
 - **`src/bin/gui.rs`**: the LaunchBear window.
 

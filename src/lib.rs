@@ -9,6 +9,7 @@ pub mod error;
 pub mod java_runtime;
 pub mod launcher;
 pub mod manifest;
+pub mod update;
 
 use std::collections::HashSet;
 use std::fs;
@@ -18,6 +19,7 @@ pub use config::{LauncherConfig, LauncherPaths};
 pub use error::{LauncherError, Result};
 pub use launcher::{JavaChoice, LaunchOptions, LaunchPlan};
 pub use manifest::Platform;
+pub use update::{UpdateCheck, check_latest};
 
 use downloader::{BatchReport, DownloadTask, Downloader};
 use manifest::{

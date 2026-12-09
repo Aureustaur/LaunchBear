@@ -24,6 +24,9 @@ pub struct LauncherConfig {
     pub server_ip: Option<String>,
     pub server_port: u16,
     pub ram_mb: u32,
+    /// Ask GitHub for a newer launcher when the window opens. Off by default,
+    /// because the launcher works without a network.
+    pub check_updates: bool,
 }
 
 impl Default for LauncherConfig {
@@ -35,6 +38,7 @@ impl Default for LauncherConfig {
             server_ip: None,
             server_port: 25565,
             ram_mb: 2048,
+            check_updates: false,
         }
     }
 }

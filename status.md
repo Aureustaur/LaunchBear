@@ -40,6 +40,15 @@ modern version, an old version, and a real server.
   Installed versions start checked; removing the check marks them for removal
   and the **Remove** button deletes them. The checked new versions download
   in the background.
+- **Settings tab**: launcher settings. A checkbox turns the GitHub release
+  check on for the next window start and saves `check_updates` in
+  `config.toml`; **Check now** runs it once. When a newer release is out, a
+  line above the tabs names it and links the release page, and the Settings
+  tab repeats it. When GitHub cannot be reached, the tab says so.
+- **Update check**: `src/update.rs` reads one GitHub answer and compares the
+  tag with the build version. It is off by default, runs in a thread so the
+  window never waits, and is the only request the window makes besides the
+  Mojang version list.
 
 ### What was checked
 

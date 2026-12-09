@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -7,7 +8,8 @@ use clap::{Parser, Subcommand};
 use mc_offline_launcher::config::LauncherPaths;
 use mc_offline_launcher::launcher::{LAUNCHER_BRAND, java_major_version};
 use mc_offline_launcher::{
-    CachedVersion, LaunchRequest, LauncherConfig, build_launch_plan, launch, list_cached, sync,
+    CachedVersion, LaunchRequest, LauncherConfig, build_launch_plan, launch, list_cached,
+    remote_version_list, sync,
 };
 
 #[derive(Parser, Debug)]
@@ -78,6 +80,17 @@ enum Command {
     /// List versions that are cached locally
     List,
 
+    /// List Minecraft versions from Mojang, with an installed marker
+    Versions {
+        /// Also list snapshots, betas and alphas
+        #[arg(long)]
+        snapshots: bool,
+
+        /// Print only the first N rows (0 = all)
+        #[arg(long, default_value_t = 0, value_name = "N")]
+        limit: usize,
+    },
+
     /// Save default profile values to config.toml
     Config {
         #[arg(long, value_name = "NAME")]
@@ -128,6 +141,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             &paths, version, username, server, port, java, ram, game_dir, dry_run,
         ),
         Command::List => run_list(&paths),
+        Command::Versions { snapshots, limit } => run_versions(&paths, snapshots, limit),
         Command::Config {
             username,
             java,
@@ -251,6 +265,58 @@ fn run_launch(
     println!("Starting Minecraft ...");
     let code = launch(paths, &request)?;
     Ok(ExitCode::from((code & 0xff) as u8))
+}
+
+fn run_versions(paths: &LauncherPaths, snapshots: bool, limit: usize) -> Result<ExitCode> {
+    println!("Fetching the version list from Mojang ...");
+    let remote =
+        remote_version_list().context("cannot fetch the version list; this needs internet")?;
+    let cached = list_cached(paths)?;
+
+    let ready: HashSet<&str> = cached
+        .iter()
+        .filter(|version| version.ready)
+        .map(|version| version.id.as_str())
+        .collect();
+    let partial: HashSet<&str> = cached
+        .iter()
+        .filter(|version| !version.ready)
+        .map(|version| version.id.as_str())
+        .collect();
+
+    println!(
+        "{:<16} {:<10} {:<12} {}",
+        "VERSION", "TYPE", "RELEASED", "INSTALLED"
+    );
+    let mut shown = 0usize;
+    for version in remote
+        .iter()
+        .filter(|version| snapshots || version.kind == "release")
+    {
+        if limit > 0 && shown >= limit {
+            break;
+        }
+        let date = version
+            .release_time
+            .as_deref()
+            .and_then(|date| date.get(0..10))
+            .unwrap_or("-");
+        let marker = if ready.contains(version.id.as_str()) {
+            "yes"
+        } else if partial.contains(version.id.as_str()) {
+            "partial"
+        } else {
+            "-"
+        };
+        println!(
+            "{:<16} {:<10} {:<12} {}",
+            version.id, version.kind, date, marker
+        );
+        shown += 1;
+    }
+    println!();
+    println!("Install a version with: mc-offline sync --version <VERSION>");
+    Ok(ExitCode::SUCCESS)
 }
 
 fn run_list(paths: &LauncherPaths) -> Result<ExitCode> {

@@ -1,0 +1,5 @@
+# Rust build output
+/target/
+
+# Temporary download files
+*.part

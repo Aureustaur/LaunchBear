@@ -1,0 +1,464 @@
+//! Offline launch: offline UUID, classpath, argument building and process
+//! spawn. This module must never make a network request.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use crate::config::LauncherPaths;
+use crate::error::{LauncherError, Result};
+use crate::manifest::{Platform, VersionDetails};
+
+pub const LAUNCHER_BRAND: &str = "mc-offline-launcher";
+
+/// User-chosen values for one launch.
+#[derive(Debug, Clone)]
+pub struct LaunchOptions {
+    pub username: String,
+    pub java: String,
+    pub ram_mb: u32,
+    pub server: Option<(String, u16)>,
+    pub game_dir: PathBuf,
+}
+
+/// Everything needed to start the game. No network access is required.
+#[derive(Debug, Clone)]
+pub struct LaunchPlan {
+    pub java: String,
+    pub jvm_args: Vec<String>,
+    pub main_class: String,
+    pub game_args: Vec<String>,
+    pub classpath: Vec<PathBuf>,
+    pub natives_dir: PathBuf,
+    pub game_dir: PathBuf,
+    pub expected_java_major: Option<u32>,
+}
+
+impl LaunchPlan {
+    pub fn classpath_string(&self) -> String {
+        build_classpath(&self.classpath)
+    }
+
+    pub fn command(&self) -> Command {
+        let mut command = Command::new(&self.java);
+        command
+            .args(&self.jvm_args)
+            .arg(&self.main_class)
+            .args(&self.game_args);
+        command.current_dir(&self.game_dir);
+        command
+    }
+
+    /// Start the game and wait for it to exit. Returns the exit code.
+    pub fn run(&self) -> Result<i32> {
+        fs::create_dir_all(&self.game_dir)?;
+        let status = self
+            .command()
+            .stdin(Stdio::inherit())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .status()
+            .map_err(|err| LauncherError::JavaNotFound(self.java.clone(), err.to_string()))?;
+        Ok(status.code().unwrap_or(1))
+    }
+
+    /// Human-readable form of the command, for `launch --dry-run`.
+    pub fn describe(&self) -> String {
+        let mut text = String::new();
+        text.push_str(&self.java);
+        for arg in &self.jvm_args {
+            text.push(' ');
+            text.push_str(arg);
+        }
+        text.push(' ');
+        text.push_str(&self.main_class);
+        for arg in &self.game_args {
+            text.push(' ');
+            text.push_str(arg);
+        }
+        text
+    }
+}
+
+/// Mojang-compatible offline UUID: MD5 of `OfflinePlayer:<username>` with
+/// UUID version 3 and the RFC 4122 variant bits set.
+pub fn offline_uuid(username: &str) -> String {
+    let digest = md5::compute(format!("OfflinePlayer:{username}").as_bytes());
+    let mut bytes = digest.0;
+    bytes[6] = (bytes[6] & 0x0f) | 0x30;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let hex = hex::encode(bytes);
+    format!(
+        "{}-{}-{}-{}-{}",
+        &hex[0..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..32]
+    )
+}
+
+fn version_major_minor(version_id: &str) -> Option<(u32, u32)> {
+    let core: String = version_id
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.')
+        .collect();
+    if !core.contains('.') {
+        return None;
+    }
+    let mut parts = core.split('.').filter(|part| !part.is_empty());
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next().and_then(|part| part.parse().ok()).unwrap_or(0);
+    Some((major, minor))
+}
+
+fn snapshot_year(version_id: &str) -> Option<u32> {
+    let prefix = version_id.get(0..2)?;
+    if !version_id.get(2..3)?.eq_ignore_ascii_case("w") {
+        return None;
+    }
+    prefix.parse().ok()
+}
+
+/// Quick Play multiplayer exists from 1.20 on.
+pub fn supports_quick_play(version_id: &str) -> bool {
+    match version_major_minor(version_id) {
+        Some((1, minor)) => minor >= 20,
+        Some((major, _)) => major > 1,
+        // Snapshot ids such as `24w14a`; 1.20 snapshots started in 2023.
+        None => snapshot_year(version_id).is_some_and(|year| year >= 23),
+    }
+}
+
+/// Server argument pair for this version: `--quickPlayMultiplayer` on 1.20+
+/// and `--server` / `--port` on older versions.
+pub fn server_args(version_id: &str, host: &str, port: u16) -> Vec<String> {
+    if supports_quick_play(version_id) {
+        vec![
+            "--quickPlayMultiplayer".to_string(),
+            format!("{host}:{port}"),
+        ]
+    } else {
+        vec![
+            "--server".to_string(),
+            host.to_string(),
+            "--port".to_string(),
+            port.to_string(),
+        ]
+    }
+}
+
+pub fn classpath_separator() -> char {
+    if cfg!(windows) { ';' } else { ':' }
+}
+
+pub fn build_classpath(jars: &[PathBuf]) -> String {
+    jars.iter()
+        .map(|jar| jar.display().to_string())
+        .collect::<Vec<_>>()
+        .join(&classpath_separator().to_string())
+}
+
+/// Build the java command pieces from cached files. Every path is checked on
+/// disk so a missing cache file fails before java starts.
+pub fn build_plan(
+    details: &VersionDetails,
+    platform: &Platform,
+    paths: &LauncherPaths,
+    options: &LaunchOptions,
+) -> Result<LaunchPlan> {
+    let libraries_dir = paths.libraries_dir();
+    let version_id = &details.id;
+    let client_jar = paths.version_jar(version_id);
+    let natives_dir = paths.natives_dir(version_id);
+
+    let mut classpath: Vec<PathBuf> = Vec::new();
+    let mut missing: Vec<String> = Vec::new();
+
+    for library in details.resolved_libraries(platform) {
+        if library.native {
+            continue;
+        }
+        let jar = libraries_dir.join(&library.rel_path);
+        if !jar.is_file() {
+            missing.push(jar.display().to_string());
+        }
+        classpath.push(jar);
+    }
+    if !client_jar.is_file() {
+        missing.push(client_jar.display().to_string());
+    }
+    if !missing.is_empty() {
+        return Err(LauncherError::MissingFiles(missing.join("\n")));
+    }
+    classpath.push(client_jar.clone());
+
+    // Older versions need the extracted native directory. Modern versions
+    // keep their native jars on the classpath; an empty directory is harmless.
+    fs::create_dir_all(&natives_dir)?;
+
+    // The document fixes the initial heap at 512M and sizes the maximum from
+    // the profile. Never make the maximum smaller than the initial value.
+    let memory_mb = options.ram_mb.max(512);
+    let jvm_args = vec![
+        format!("-Xmx{memory_mb}M"),
+        "-Xms512M".to_string(),
+        format!("-Djava.library.path={}", natives_dir.display()),
+        format!("-Dminecraft.launcher.brand={LAUNCHER_BRAND}"),
+        format!("-Dminecraft.launcher.version={}", env!("CARGO_PKG_VERSION")),
+        "-cp".to_string(),
+        build_classpath(&classpath),
+    ];
+
+    let mut game_args: Vec<String> = vec![
+        "--username".to_string(),
+        options.username.clone(),
+        "--version".to_string(),
+        details.id.clone(),
+        "--versionType".to_string(),
+        details
+            .kind
+            .clone()
+            .unwrap_or_else(|| "release".to_string()),
+        "--gameDir".to_string(),
+        options.game_dir.display().to_string(),
+        "--assetsDir".to_string(),
+        paths.assets_dir().display().to_string(),
+        "--assetIndex".to_string(),
+        details.asset_index.id.clone(),
+        "--uuid".to_string(),
+        offline_uuid(&options.username),
+        "--accessToken".to_string(),
+        "0".to_string(),
+        "--userType".to_string(),
+        "legacy".to_string(),
+    ];
+
+    if let Some((host, port)) = &options.server {
+        game_args.extend(server_args(&details.id, host, *port));
+    }
+
+    Ok(LaunchPlan {
+        java: options.java.clone(),
+        jvm_args,
+        main_class: details.main_class.clone(),
+        game_args,
+        classpath,
+        natives_dir,
+        game_dir: options.game_dir.clone(),
+        expected_java_major: details.java_version.as_ref().map(|j| j.major_version),
+    })
+}
+
+/// Major version of the local java, from `java -version`.
+pub fn java_major_version(java: &str) -> Option<u32> {
+    let output = Command::new(java).arg("-version").output().ok()?;
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stderr),
+        String::from_utf8_lossy(&output.stdout)
+    );
+    parse_java_version(&text)
+}
+
+pub fn parse_java_version(text: &str) -> Option<u32> {
+    let start = text.find('"')? + 1;
+    let rest = &text[start..];
+    let end = rest.find('"')?;
+    let version = &rest[..end];
+    let mut parts = version.split(|c: char| c == '.' || c == '_' || c == '-' || c == '+');
+    let first: u32 = parts.next()?.parse().ok()?;
+    if first == 1 {
+        parts.next()?.parse().ok()
+    } else {
+        Some(first)
+    }
+}
+
+/// Path used to check that the natives directory has content.
+pub fn natives_ready(natives_dir: &Path) -> bool {
+    let Ok(mut entries) = fs::read_dir(natives_dir) else {
+        return false;
+    };
+    entries.next().is_some()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DETAILS_1214: &str = r#"{
+        "id": "1.21.4",
+        "type": "release",
+        "mainClass": "net.minecraft.client.main.Main",
+        "assetIndex": { "id": "19", "url": "https://example.invalid/index.json" },
+        "downloads": { "client": { "url": "https://example.invalid/client.jar" } },
+        "javaVersion": { "majorVersion": 21 },
+        "libraries": [
+            {
+                "name": "com.mojang:brigadier:1.3.10",
+                "downloads": {
+                    "artifact": {
+                        "path": "com/mojang/brigadier/1.3.10/brigadier-1.3.10.jar",
+                        "url": "https://example.invalid/brigadier.jar"
+                    }
+                }
+            }
+        ]
+    }"#;
+
+    fn details(id: &str) -> VersionDetails {
+        let json = DETAILS_1214.replace("\"1.21.4\"", &format!("\"{id}\""));
+        serde_json::from_str(&json).unwrap()
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("mc-offline-launch-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn prepare_cache(paths: &LauncherPaths, version: &str) {
+        let jar = paths.version_jar(version);
+        fs::create_dir_all(jar.parent().unwrap()).unwrap();
+        fs::write(&jar, b"jar").unwrap();
+        let lib = paths
+            .libraries_dir()
+            .join("com/mojang/brigadier/1.3.10/brigadier-1.3.10.jar");
+        fs::create_dir_all(lib.parent().unwrap()).unwrap();
+        fs::write(&lib, b"lib").unwrap();
+    }
+
+    fn options() -> LaunchOptions {
+        LaunchOptions {
+            username: "Player1".to_string(),
+            java: "java".to_string(),
+            ram_mb: 2048,
+            server: None,
+            game_dir: PathBuf::from("/tmp/mc-offline-game"),
+        }
+    }
+
+    #[test]
+    fn offline_uuid_matches_mojang_algorithm() {
+        assert_eq!(
+            offline_uuid("Player1"),
+            "681f539b-8bb8-3f85-85e5-a2945f6c6539"
+        );
+        assert_eq!(
+            offline_uuid("Notch"),
+            "b50ad385-829d-3141-a216-7e7d7539ba7f"
+        );
+        let uuid = offline_uuid("Steve");
+        assert_eq!(uuid.len(), 36);
+        assert_eq!(uuid.as_bytes()[14], b'3');
+        assert!(matches!(uuid.as_bytes()[19], b'8' | b'9' | b'a' | b'b'));
+        assert_ne!(offline_uuid("Steve"), offline_uuid("Alex"));
+    }
+
+    #[test]
+    fn classpath_uses_platform_separator() {
+        let jars = vec![PathBuf::from("/cache/a.jar"), PathBuf::from("/cache/b.jar")];
+        let expected = format!("/cache/a.jar{}", classpath_separator()) + "/cache/b.jar";
+        assert_eq!(build_classpath(&jars), expected);
+    }
+
+    #[test]
+    fn quick_play_detection_by_version() {
+        assert!(!supports_quick_play("1.19.4"));
+        assert!(!supports_quick_play("1.12.2"));
+        assert!(supports_quick_play("1.20"));
+        assert!(supports_quick_play("1.20.1"));
+        assert!(supports_quick_play("1.21.4"));
+        assert!(supports_quick_play("24w14a"));
+        assert!(!supports_quick_play("13w41a"));
+    }
+
+    #[test]
+    fn server_args_pick_the_right_flag() {
+        assert_eq!(
+            server_args("1.21.4", "192.168.1.50", 25565),
+            vec![
+                "--quickPlayMultiplayer".to_string(),
+                "192.168.1.50:25565".to_string()
+            ]
+        );
+        assert_eq!(
+            server_args("1.19.4", "192.168.1.50", 25565),
+            vec![
+                "--server".to_string(),
+                "192.168.1.50".to_string(),
+                "--port".to_string(),
+                "25565".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn plan_has_classpath_uuid_and_quick_play() {
+        let dir = temp_dir("plan");
+        let paths = LauncherPaths::new(&dir);
+        prepare_cache(&paths, "1.21.4");
+        let details = details("1.21.4");
+        let platform = Platform::new("linux", "x86_64");
+        let mut opts = options();
+        opts.server = Some(("192.168.1.50".to_string(), 25565));
+
+        let plan = build_plan(&details, &platform, &paths, &opts).unwrap();
+        let classpath = plan.classpath_string();
+
+        assert!(classpath.contains("brigadier-1.3.10.jar"));
+        assert!(classpath.ends_with("1.21.4.jar"));
+        assert_eq!(plan.classpath.last().unwrap(), &paths.version_jar("1.21.4"));
+        assert!(plan.jvm_args.contains(&"-Xmx2048M".to_string()));
+        assert!(plan.jvm_args.contains(&"-Xms512M".to_string()));
+        assert_eq!(plan.main_class, "net.minecraft.client.main.Main");
+        assert_eq!(plan.expected_java_major, Some(21));
+        assert!(has_pair(
+            &plan.game_args,
+            "--uuid",
+            "681f539b-8bb8-3f85-85e5-a2945f6c6539"
+        ));
+        assert!(has_pair(&plan.game_args, "--username", "Player1"));
+        assert!(has_pair(&plan.game_args, "--assetIndex", "19"));
+        assert!(has_pair(
+            &plan.game_args,
+            "--quickPlayMultiplayer",
+            "192.168.1.50:25565"
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plan_reports_missing_cache_files() {
+        let dir = temp_dir("missing");
+        let paths = LauncherPaths::new(&dir);
+        let details = details("1.21.4");
+        let result = build_plan(
+            &details,
+            &Platform::new("linux", "x86_64"),
+            &paths,
+            &options(),
+        );
+        assert!(matches!(result, Err(LauncherError::MissingFiles(_))));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn java_version_parsing() {
+        assert_eq!(
+            parse_java_version("openjdk version \"21.0.1\" 2023-10-17"),
+            Some(21)
+        );
+        assert_eq!(parse_java_version("java version \"1.8.0_412\""), Some(8));
+        assert_eq!(parse_java_version("no version here"), None);
+    }
+
+    fn has_pair(args: &[String], key: &str, value: &str) -> bool {
+        args.windows(2)
+            .any(|pair| pair[0] == key && pair[1] == value)
+    }
+}

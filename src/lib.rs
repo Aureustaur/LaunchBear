@@ -1,0 +1,273 @@
+//! Offline-first Minecraft: Java Edition launcher.
+//!
+//! `sync` downloads and verifies a version while online. `launch` reads only
+//! local files and starts java; it makes no network request.
+
+pub mod config;
+pub mod downloader;
+pub mod error;
+pub mod launcher;
+pub mod manifest;
+
+use std::collections::HashSet;
+use std::fs;
+use std::path::PathBuf;
+
+pub use config::{LauncherConfig, LauncherPaths};
+pub use error::{LauncherError, Result};
+pub use launcher::{LaunchOptions, LaunchPlan};
+pub use manifest::Platform;
+
+use downloader::{BatchReport, DownloadTask, Downloader};
+use manifest::{
+    ASSET_OBJECT_BASE_URL, AssetIndexFile, ResolvedLibrary, VERSION_MANIFEST_URL, VersionDetails,
+    VersionManifest,
+};
+
+#[derive(Debug, Default, Clone)]
+pub struct SyncReport {
+    pub version: String,
+    pub downloaded: usize,
+    pub skipped: usize,
+    pub natives_extracted: usize,
+    pub failures: Vec<String>,
+}
+
+impl SyncReport {
+    fn merge(&mut self, batch: BatchReport) {
+        self.downloaded += batch.downloaded;
+        self.skipped += batch.skipped;
+        self.failures.extend(batch.failures);
+    }
+
+    fn count(&mut self, downloaded: bool) {
+        if downloaded {
+            self.downloaded += 1;
+        } else {
+            self.skipped += 1;
+        }
+    }
+
+    pub fn is_complete(&self) -> bool {
+        self.failures.is_empty()
+    }
+}
+
+/// Download a version, its client jar, libraries, native jars and assets into
+/// the cache. Files that already match their SHA1 are skipped, so running this
+/// again after a dropped connection only fetches what is missing.
+pub fn sync(paths: &LauncherPaths, version_input: &str, workers: usize) -> Result<SyncReport> {
+    paths.ensure()?;
+    let downloader = Downloader::with_workers(workers)?;
+
+    let manifest: VersionManifest =
+        serde_json::from_slice(&downloader.get_bytes(VERSION_MANIFEST_URL)?)?;
+    let manifest_version = manifest
+        .resolve(version_input)
+        .ok_or_else(|| LauncherError::VersionNotInManifest(version_input.to_string()))?
+        .clone();
+    let version_id = manifest_version.id.clone();
+    let mut report = SyncReport {
+        version: version_id.clone(),
+        ..Default::default()
+    };
+
+    // Version metadata JSON.
+    let version_json_path = paths.version_json(&version_id);
+    let task = DownloadTask::new(&manifest_version.url, &version_json_path)
+        .with_sha1(manifest_version.sha1.clone());
+    report.count(downloader.ensure(&task, None)?);
+
+    let details: VersionDetails = serde_json::from_slice(&fs::read(&version_json_path)?)?;
+
+    // Client jar.
+    let client = &details.downloads.client;
+    let task = DownloadTask::new(&client.url, paths.version_jar(&version_id))
+        .with_sha1(client.sha1.clone())
+        .with_size(client.size);
+    report.count(downloader.ensure(&task, None)?);
+
+    // Asset index.
+    let asset_index = &details.asset_index;
+    let asset_index_path = paths.asset_index(&asset_index.id);
+    let task = DownloadTask::new(&asset_index.url, &asset_index_path)
+        .with_sha1(asset_index.sha1.clone())
+        .with_size(asset_index.size);
+    report.count(downloader.ensure(&task, None)?);
+    let asset_index_file: AssetIndexFile = serde_json::from_slice(&fs::read(&asset_index_path)?)?;
+
+    // Libraries and native jars.
+    let platform = Platform::current();
+    let libraries = details.resolved_libraries(&platform);
+    let library_tasks: Vec<DownloadTask> = libraries
+        .iter()
+        .map(|library| {
+            DownloadTask::new(&library.url, paths.libraries_dir().join(&library.rel_path))
+                .with_sha1(library.sha1.clone())
+                .with_size(library.size)
+        })
+        .collect();
+    let library_report = downloader.ensure_batch(&library_tasks, "libraries")?;
+    report.merge(library_report);
+
+    // Assets: each object lives at objects/<first 2 hex>/<sha1>.
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut asset_tasks: Vec<DownloadTask> = Vec::new();
+    for object in asset_index_file.objects.values() {
+        if object.hash.len() < 2 || !seen.insert(object.hash.clone()) {
+            continue;
+        }
+        let url = format!(
+            "{ASSET_OBJECT_BASE_URL}/{}/{}",
+            &object.hash[0..2],
+            object.hash
+        );
+        let size = if object.size > 0 {
+            Some(object.size)
+        } else {
+            None
+        };
+        asset_tasks.push(
+            DownloadTask::new(url, paths.asset_object(&object.hash))
+                .with_sha1(Some(object.hash.clone()))
+                .with_size(size),
+        );
+    }
+    let asset_report = downloader.ensure_batch(&asset_tasks, "assets")?;
+    report.merge(asset_report);
+
+    // Extract native jars that were downloaded.
+    let native_files: Vec<&ResolvedLibrary> =
+        libraries.iter().filter(|library| library.native).collect();
+    if !native_files.is_empty() {
+        let natives_dir = paths.natives_dir(&version_id);
+        for library in native_files {
+            let jar = paths.libraries_dir().join(&library.rel_path);
+            if !jar.is_file() {
+                continue;
+            }
+            report.natives_extracted +=
+                downloader::extract_natives(&jar, &natives_dir, &library.exclude)?;
+        }
+    }
+
+    Ok(report)
+}
+
+/// One cached version, as shown by `list`.
+#[derive(Debug, Clone)]
+pub struct CachedVersion {
+    pub id: String,
+    pub kind: Option<String>,
+    pub java_major: Option<u32>,
+    pub jar_bytes: u64,
+    pub ready: bool,
+}
+
+/// Versions that have metadata in the cache, newest entry last.
+pub fn list_cached(paths: &LauncherPaths) -> Result<Vec<CachedVersion>> {
+    let mut versions: Vec<CachedVersion> = Vec::new();
+    let dir = paths.versions_dir();
+    if !dir.is_dir() {
+        return Ok(versions);
+    }
+
+    let mut entries: Vec<PathBuf> = fs::read_dir(&dir)?
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir())
+        .collect();
+    entries.sort();
+
+    for entry in entries {
+        let Some(id) = entry
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+        else {
+            continue;
+        };
+        let json_path = paths.version_json(&id);
+        if !json_path.is_file() {
+            continue;
+        }
+        let Ok(bytes) = fs::read(&json_path) else {
+            continue;
+        };
+        let Ok(details) = serde_json::from_slice::<VersionDetails>(&bytes) else {
+            continue;
+        };
+        let jar = paths.version_jar(&id);
+        let jar_bytes = fs::metadata(&jar).map(|meta| meta.len()).unwrap_or(0);
+        versions.push(CachedVersion {
+            id,
+            kind: details.kind,
+            java_major: details.java_version.as_ref().map(|java| java.major_version),
+            jar_bytes,
+            ready: jar.is_file() && jar_bytes > 0,
+        });
+    }
+    Ok(versions)
+}
+
+/// Values for one launch request.
+#[derive(Debug, Clone)]
+pub struct LaunchRequest {
+    pub version: String,
+    pub username: String,
+    pub java: String,
+    pub ram_mb: u32,
+    pub server: Option<(String, u16)>,
+    pub game_dir: PathBuf,
+}
+
+/// Build the java command from cached files only.
+pub fn build_launch_plan(paths: &LauncherPaths, request: &LaunchRequest) -> Result<LaunchPlan> {
+    let version_json = paths.version_json(&request.version);
+    if !version_json.is_file() {
+        return Err(LauncherError::VersionNotCached(request.version.clone()));
+    }
+    let details: VersionDetails = serde_json::from_slice(&fs::read(&version_json)?)?;
+    let platform = Platform::current();
+    ensure_natives(paths, &details, &platform)?;
+
+    let options = LaunchOptions {
+        username: request.username.clone(),
+        java: request.java.clone(),
+        ram_mb: request.ram_mb,
+        server: request.server.clone(),
+        game_dir: request.game_dir.clone(),
+    };
+    launcher::build_plan(&details, &platform, paths, &options)
+}
+
+/// Extract native jars from the cache when the natives directory is missing.
+/// This reads local files only.
+pub fn ensure_natives(
+    paths: &LauncherPaths,
+    details: &VersionDetails,
+    platform: &Platform,
+) -> Result<usize> {
+    let natives_dir = paths.natives_dir(&details.id);
+    let libraries = details.resolved_libraries(platform);
+    if !libraries.iter().any(|library| library.native) {
+        return Ok(0);
+    }
+    if launcher::natives_ready(&natives_dir) {
+        return Ok(0);
+    }
+
+    let mut extracted = 0;
+    for library in libraries.iter().filter(|library| library.native) {
+        let jar = paths.libraries_dir().join(&library.rel_path);
+        if jar.is_file() {
+            extracted += downloader::extract_natives(&jar, &natives_dir, &library.exclude)?;
+        }
+    }
+    Ok(extracted)
+}
+
+/// Start a cached version offline and wait for it to exit.
+pub fn launch(paths: &LauncherPaths, request: &LaunchRequest) -> Result<i32> {
+    let plan = build_launch_plan(paths, request)?;
+    plan.run()
+}

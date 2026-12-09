@@ -1,0 +1,360 @@
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use anyhow::{Context, Result, anyhow};
+use clap::{Parser, Subcommand};
+
+use mc_offline_launcher::config::LauncherPaths;
+use mc_offline_launcher::launcher::{LAUNCHER_BRAND, java_major_version};
+use mc_offline_launcher::{
+    CachedVersion, LaunchRequest, LauncherConfig, build_launch_plan, launch, list_cached, sync,
+};
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "mc-offline",
+    version,
+    about = "Offline-first Minecraft: Java Edition launcher",
+    long_about = "A fast launcher for offline Minecraft. Use `sync` while online to fill the cache, \
+                  then `launch` needs no network at all."
+)]
+struct Cli {
+    /// Cache root. Default: $MC_OFFLINE_DATA_DIR, then the platform app data dir
+    #[arg(long, global = true, value_name = "DIR")]
+    data_dir: Option<PathBuf>,
+
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand, Debug)]
+enum Command {
+    /// Download a version, its libraries and assets for offline play
+    Sync {
+        /// Version id, or `latest` / `latest-release` / `latest-snapshot`
+        #[arg(short, long, value_name = "VERSION")]
+        version: String,
+
+        /// Parallel download workers
+        #[arg(long, default_value_t = 8, value_name = "N")]
+        workers: usize,
+    },
+
+    /// Start Minecraft without any network access
+    Launch {
+        /// Version id; defaults to `default_version` in config.toml
+        #[arg(short, long, value_name = "VERSION")]
+        version: Option<String>,
+
+        /// Player name; defaults to `username` in config.toml
+        #[arg(short, long, value_name = "NAME")]
+        username: Option<String>,
+
+        /// LAN server address; defaults to `server_ip` in config.toml
+        #[arg(long, value_name = "HOST")]
+        server: Option<String>,
+
+        /// LAN server port; defaults to `server_port` in config.toml
+        #[arg(long, value_name = "PORT")]
+        port: Option<u16>,
+
+        /// Java executable; defaults to `java_path` in config.toml
+        #[arg(long, value_name = "JAVA")]
+        java: Option<String>,
+
+        /// Heap size in MiB; defaults to `ram_mb` in config.toml
+        #[arg(long, value_name = "MB")]
+        ram: Option<u32>,
+
+        /// Game directory; default: <data-dir>/game
+        #[arg(long, value_name = "DIR")]
+        game_dir: Option<PathBuf>,
+
+        /// Show the java command without starting the game
+        #[arg(long)]
+        dry_run: bool,
+    },
+
+    /// List versions that are cached locally
+    List,
+
+    /// Save default profile values to config.toml
+    Config {
+        #[arg(long, value_name = "NAME")]
+        username: Option<String>,
+        #[arg(long, value_name = "JAVA")]
+        java: Option<String>,
+        #[arg(long, value_name = "MB")]
+        ram: Option<u32>,
+        #[arg(long, value_name = "HOST")]
+        server: Option<String>,
+        #[arg(long, value_name = "PORT")]
+        port: Option<u16>,
+        #[arg(long = "default-version", value_name = "VERSION")]
+        default_version: Option<String>,
+        /// Print the saved profile
+        #[arg(long)]
+        show: bool,
+    },
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match run(cli) {
+        Ok(code) => code,
+        Err(err) => {
+            eprintln!("error: {err:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(cli: Cli) -> Result<ExitCode> {
+    let paths = LauncherPaths::discover(cli.data_dir.clone())
+        .context("cannot resolve the data directory")?;
+
+    match cli.command {
+        Command::Sync { version, workers } => run_sync(&paths, &version, workers),
+        Command::Launch {
+            version,
+            username,
+            server,
+            port,
+            java,
+            ram,
+            game_dir,
+            dry_run,
+        } => run_launch(
+            &paths, version, username, server, port, java, ram, game_dir, dry_run,
+        ),
+        Command::List => run_list(&paths),
+        Command::Config {
+            username,
+            java,
+            ram,
+            server,
+            port,
+            default_version,
+            show,
+        } => run_config(
+            &paths,
+            username,
+            java,
+            ram,
+            server,
+            port,
+            default_version,
+            show,
+        ),
+    }
+}
+
+fn run_sync(paths: &LauncherPaths, version: &str, workers: usize) -> Result<ExitCode> {
+    println!("Data directory: {}", paths.data_dir().display());
+    println!("Syncing Minecraft {version} ...");
+    let report = sync(paths, version, workers)?;
+
+    println!(
+        "Minecraft {}: {} downloaded, {} already cached",
+        report.version, report.downloaded, report.skipped
+    );
+    if report.natives_extracted > 0 {
+        println!("Extracted {} native file(s)", report.natives_extracted);
+    }
+    if report.failures.is_empty() {
+        println!(
+            "Cache is complete. `mc-offline launch --version {}` works offline.",
+            report.version
+        );
+        Ok(ExitCode::SUCCESS)
+    } else {
+        eprintln!("{} file(s) failed:", report.failures.len());
+        for failure in &report.failures {
+            eprintln!("  {failure}");
+        }
+        eprintln!(
+            "Run `mc-offline sync --version {}` again to retry.",
+            report.version
+        );
+        Ok(ExitCode::FAILURE)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_launch(
+    paths: &LauncherPaths,
+    version: Option<String>,
+    username: Option<String>,
+    server: Option<String>,
+    port: Option<u16>,
+    java: Option<String>,
+    ram: Option<u32>,
+    game_dir: Option<PathBuf>,
+    dry_run: bool,
+) -> Result<ExitCode> {
+    let config = paths.load_config()?;
+    let version = version
+        .or(config.default_version.clone())
+        .ok_or_else(|| {
+            anyhow!(
+                "no version given; pass --version or run `mc-offline config --default-version <VERSION>`"
+            )
+        })?;
+    let request = LaunchRequest {
+        version,
+        username: username.unwrap_or(config.username.clone()),
+        java: java.unwrap_or(config.java_path.clone()),
+        ram_mb: ram.unwrap_or(config.ram_mb),
+        server: server
+            .or(config.server_ip.clone())
+            .map(|host| (host, port.unwrap_or(config.server_port))),
+        game_dir: game_dir.unwrap_or_else(|| paths.data_dir().join("game")),
+    };
+
+    let plan = build_launch_plan(paths, &request)?;
+
+    if dry_run {
+        println!("{}", plan.describe());
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    println!("{LAUNCHER_BRAND}: {} offline", request.username);
+    println!("Version:     {}", request.version);
+    println!(
+        "UUID:        {}",
+        mc_offline_launcher::launcher::offline_uuid(&request.username)
+    );
+    if let Some((host, port)) = &request.server {
+        println!("Server:      {host}:{port}");
+    }
+    println!("Game dir:    {}", plan.game_dir.display());
+    println!("Classpath:   {} entries", plan.classpath.len());
+
+    if let Some(expected) = plan.expected_java_major {
+        match java_major_version(&plan.java) {
+            Some(found) if found != expected => {
+                eprintln!(
+                    "warning: this version needs Java {expected}, but `{}` reports Java {found}",
+                    plan.java
+                );
+            }
+            None => {
+                eprintln!(
+                    "warning: cannot read the version of `{}`; expected Java {expected}",
+                    plan.java
+                );
+            }
+            _ => {}
+        }
+    }
+
+    println!("Starting Minecraft ...");
+    let code = launch(paths, &request)?;
+    Ok(ExitCode::from((code & 0xff) as u8))
+}
+
+fn run_list(paths: &LauncherPaths) -> Result<ExitCode> {
+    let versions = list_cached(paths)?;
+    if versions.is_empty() {
+        println!("No cached versions in {}", paths.versions_dir().display());
+        println!("Run `mc-offline sync --version <VERSION>` while online first.");
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    println!(
+        "{:<14} {:<10} {:>10} {:>7}  {}",
+        "VERSION", "TYPE", "CLIENT", "JAVA", "READY"
+    );
+    for CachedVersion {
+        id,
+        kind,
+        java_major,
+        jar_bytes,
+        ready,
+    } in versions
+    {
+        println!(
+            "{:<14} {:<10} {:>10} {:>7}  {}",
+            id,
+            kind.unwrap_or_else(|| "-".to_string()),
+            format_size(jar_bytes),
+            java_major
+                .map(|major| major.to_string())
+                .unwrap_or_else(|| "-".to_string()),
+            if ready { "yes" } else { "no" }
+        );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_config(
+    paths: &LauncherPaths,
+    username: Option<String>,
+    java: Option<String>,
+    ram: Option<u32>,
+    server: Option<String>,
+    port: Option<u16>,
+    default_version: Option<String>,
+    show: bool,
+) -> Result<ExitCode> {
+    let mut config = paths.load_config()?;
+    let mut changed = false;
+
+    if let Some(value) = username {
+        config.username = value;
+        changed = true;
+    }
+    if let Some(value) = java {
+        config.java_path = value;
+        changed = true;
+    }
+    if let Some(value) = ram {
+        config.ram_mb = value;
+        changed = true;
+    }
+    if let Some(value) = server {
+        config.server_ip = Some(value);
+        changed = true;
+    }
+    if let Some(value) = port {
+        config.server_port = value;
+        changed = true;
+    }
+    if let Some(value) = default_version {
+        config.default_version = Some(value);
+        changed = true;
+    }
+
+    if changed {
+        paths.save_config(&config)?;
+        println!("Saved {}", paths.config_path().display());
+    }
+    if show || !changed {
+        print_config(&config);
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn print_config(config: &LauncherConfig) {
+    println!("username        = {}", config.username);
+    println!("java_path       = {}", config.java_path);
+    println!(
+        "default_version = {}",
+        config.default_version.as_deref().unwrap_or("-")
+    );
+    println!(
+        "server_ip       = {}",
+        config.server_ip.as_deref().unwrap_or("-")
+    );
+    println!("server_port     = {}", config.server_port);
+    println!("ram_mb          = {}", config.ram_mb);
+}
+
+fn format_size(bytes: u64) -> String {
+    const MIB: f64 = 1024.0 * 1024.0;
+    if bytes == 0 {
+        return "-".to_string();
+    }
+    format!("{:.1} MiB", bytes as f64 / MIB)
+}

@@ -84,7 +84,8 @@ none, so nothing must be installed by hand.
 ```
 
 `remove` deletes only `versions/<id>`. Libraries and assets stay, because other
-versions can use the same files.
+versions can use the same files. Java runtimes that no cached version needs go
+too, so the cache does not keep growing.
 
 ## How it stays offline
 

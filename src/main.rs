@@ -10,7 +10,7 @@ use mc_offline_launcher::java_runtime::ensure_java_runtime;
 use mc_offline_launcher::launcher::LAUNCHER_BRAND;
 use mc_offline_launcher::{
     CachedVersion, LaunchRequest, LauncherConfig, build_launch_plan, choose_java, launch,
-    list_cached, remote_version_list, remove_version, sync,
+    list_cached, remote_version_list, remove_unused_java, remove_version, sync,
 };
 
 #[derive(Parser, Debug)]
@@ -334,6 +334,21 @@ fn run_remove(paths: &LauncherPaths, version: Vec<String>, partial: bool) -> Res
                 eprintln!("cannot remove {id}: {err}");
             }
         }
+    }
+
+    // A runtime that no cached version needs stays around otherwise.
+    match remove_unused_java(paths) {
+        Ok(removed) => {
+            for java in &removed {
+                println!(
+                    "Removed Java {} runtime: {} file(s), {} freed",
+                    java.major,
+                    java.files,
+                    format_bytes(java.freed_bytes)
+                );
+            }
+        }
+        Err(err) => eprintln!("cannot check the Java runtimes: {err}"),
     }
 
     // A removed version must not stay the default, or `launch` fails.

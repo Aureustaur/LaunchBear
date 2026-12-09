@@ -13,7 +13,7 @@ use eframe::egui;
 use mc_offline_launcher::config::{LauncherConfig, LauncherPaths};
 use mc_offline_launcher::{
     CachedVersion, LaunchRequest, RemoteVersion, build_launch_plan, choose_java, list_cached,
-    remote_version_list, remove_version, sync_with_progress,
+    remote_version_list, remove_unused_java, remove_version, sync_with_progress,
 };
 
 /// The logo is compiled into the binary, so the window needs no extra file.
@@ -539,12 +539,22 @@ impl GuiApp {
                     self.remove_confirm = None;
                     match remove_version(&self.paths, &id) {
                         Ok(report) => {
-                            self.info = Some(format!(
+                            let mut note = format!(
                                 "Removed {}: {} file(s), {} freed.",
                                 report.version,
                                 report.files,
                                 human_size(report.freed_bytes)
-                            ));
+                            );
+                            if let Ok(removed) = remove_unused_java(&self.paths) {
+                                for java in removed {
+                                    note.push_str(&format!(
+                                        " Java {} runtime freed ({}).",
+                                        java.major,
+                                        human_size(java.freed_bytes)
+                                    ));
+                                }
+                            }
+                            self.info = Some(note);
                             if self.config.default_version.as_deref() == Some(id.as_str()) {
                                 self.config.default_version = None;
                                 let _ = self.paths.save_config(&self.config);

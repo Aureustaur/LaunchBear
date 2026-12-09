@@ -287,6 +287,94 @@ pub fn materialize_virtual_assets(
     Ok(written)
 }
 
+/// A Java runtime that `remove` deleted from the cache.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemovedJava {
+    pub major: u32,
+    pub files: usize,
+    pub freed_bytes: u64,
+}
+
+/// Versions before 1.6 have no `javaVersion` field; they run on Java 8.
+pub const LEGACY_JAVA_MAJOR: u32 = 8;
+
+/// The Java majors that cached versions still need.
+pub fn needed_java_majors(paths: &LauncherPaths) -> Result<HashSet<u32>> {
+    let mut majors = HashSet::new();
+    for version in list_cached(paths)? {
+        majors.insert(version.java_major.unwrap_or(LEGACY_JAVA_MAJOR));
+    }
+    Ok(majors)
+}
+
+/// Delete Java runtimes in the cache, and leftover Java archives, that no
+/// cached version needs any more. Call this after versions are removed.
+pub fn remove_unused_java(paths: &LauncherPaths) -> Result<Vec<RemovedJava>> {
+    let needed = needed_java_majors(paths)?;
+    let java_dir = paths.java_dir();
+    let mut removed: Vec<RemovedJava> = Vec::new();
+    if !java_dir.is_dir() {
+        return Ok(removed);
+    }
+
+    let mut entries: Vec<PathBuf> = fs::read_dir(&java_dir)?
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .collect();
+    entries.sort();
+
+    for entry in entries {
+        let Some(name) = entry
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+        else {
+            continue;
+        };
+        // A runtime is `java/<major>/`; a broken download can leave an
+        // archive such as `java/temurin-17.tar.gz`.
+        let Some(major) = parse_java_entry(&name) else {
+            continue;
+        };
+        if needed.contains(&major) {
+            continue;
+        }
+
+        let (files, freed) = if entry.is_dir() {
+            let (files, _dirs, bytes) = dir_size(&entry)?;
+            fs::remove_dir_all(&entry)?;
+            (files, bytes)
+        } else {
+            let bytes = fs::metadata(&entry).map(|meta| meta.len()).unwrap_or(0);
+            fs::remove_file(&entry)?;
+            (1, bytes)
+        };
+
+        match removed.iter_mut().find(|item| item.major == major) {
+            Some(item) => {
+                item.files += files;
+                item.freed_bytes += freed;
+            }
+            None => removed.push(RemovedJava {
+                major,
+                files,
+                freed_bytes: freed,
+            }),
+        }
+    }
+
+    removed.sort_by_key(|item| item.major);
+    Ok(removed)
+}
+
+/// Java major of a folder or archive name below `java/`.
+fn parse_java_entry(name: &str) -> Option<u32> {
+    if let Ok(major) = name.parse::<u32>() {
+        return Some(major);
+    }
+    let rest = name.strip_prefix("temurin-")?;
+    rest.split('.').next()?.parse().ok()
+}
+
 fn dir_size(dir: &Path) -> Result<(usize, usize, u64)> {
     let mut files = 0usize;
     let mut dirs = 0usize;
@@ -489,6 +577,53 @@ mod tests {
         for bad in ["", "..", ".", "../1.21.4", "a/b", "a\\b", "/etc", ".hidden"] {
             assert!(!is_valid_version_id(bad), "{bad} should be invalid");
         }
+    }
+
+    #[test]
+    fn remove_unused_java_keeps_the_needed_runtime() {
+        let paths = temp_paths("java");
+        paths.ensure().unwrap();
+        fs::create_dir_all(paths.version_dir("1.21.4")).unwrap();
+        fs::write(
+            paths.version_json("1.21.4"),
+            br#"{"id":"1.21.4","mainClass":"a","assetIndex":{"id":"1","url":"u"},"downloads":{"client":{"url":"u"}},"javaVersion":{"majorVersion":21}}"#,
+        )
+        .unwrap();
+        for major in [8u32, 17, 21] {
+            fs::create_dir_all(paths.java_runtime_bin(major).parent().unwrap()).unwrap();
+            fs::write(paths.java_runtime_bin(major), b"#").unwrap();
+        }
+        let leftover = paths.java_dir().join("temurin-8.tar.gz");
+        fs::write(&leftover, b"archive").unwrap();
+
+        let removed = remove_unused_java(&paths).unwrap();
+        assert_eq!(
+            removed.iter().map(|item| item.major).collect::<Vec<_>>(),
+            vec![8, 17]
+        );
+        assert_eq!(removed[0].files, 2, "runtime file and archive");
+        assert!(paths.java_runtime_bin(21).is_file());
+        assert!(!paths.java_runtime_dir(8).exists());
+        assert!(!leftover.exists());
+        let _ = fs::remove_dir_all(paths.data_dir());
+    }
+
+    #[test]
+    fn old_versions_keep_java_8() {
+        let paths = temp_paths("java-legacy");
+        paths.ensure().unwrap();
+        fs::create_dir_all(paths.version_dir("1.5.2")).unwrap();
+        fs::write(
+            paths.version_json("1.5.2"),
+            br#"{"id":"1.5.2","mainClass":"a","assetIndex":{"id":"1","url":"u"},"downloads":{"client":{"url":"u"}}}"#,
+        )
+        .unwrap();
+        fs::create_dir_all(paths.java_runtime_bin(8).parent().unwrap()).unwrap();
+        fs::write(paths.java_runtime_bin(8), b"#").unwrap();
+
+        assert!(remove_unused_java(&paths).unwrap().is_empty());
+        assert!(paths.java_runtime_dir(8).is_dir());
+        let _ = fs::remove_dir_all(paths.data_dir());
     }
 
     #[test]

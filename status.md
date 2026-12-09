@@ -56,6 +56,9 @@ modern version, an old version, and a real server.
 - `remove --version 1.20.1` deleted the folder and cleared `default_version`.
   A path such as `../config.toml` is refused. `remove --partial` deleted a
   half download.
+- `remove` also deleted Java runtimes that no cached version needs: with
+  `1.21.4` (Java 21) and `1.5.2` (Java 8) cached, removing `1.21.4` dropped
+  Java 17 and 21 and kept Java 8; removing `1.5.2` dropped Java 8.
 - `java --version 17` fetched a Temurin JDK (318 MiB with the unpacked copy),
   checked its SHA256, unpacked it, and its `bin/java` reports Java 17. A
   second call used the cache and downloaded nothing.
@@ -86,6 +89,5 @@ file is not committed. Nothing is pushed.
 ## What I think needs doing next
 
 1. Start `mc-offline-gui` from the menu and check the window on the real screen.
-2. Let `remove` also delete a Java runtime that no cached version needs.
-3. Let `remove` take several versions at once from the window list.
-4. Add a size column to the Play tab, so disk use is clear before a removal.
+2. Let `remove` take several versions at once from the window list.
+3. Add a size column to the Play tab, so disk use is clear before a removal.

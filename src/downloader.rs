@@ -39,6 +39,29 @@ pub fn sha1_bytes(bytes: &[u8]) -> String {
     hex::encode(hasher.finalize())
 }
 
+/// Bytes already in a `.part` file that can be kept. A part that is missing,
+/// empty, or as large as the whole file is dropped, because a Range request
+/// for it would fail with 416.
+fn resume_offset(part: &Path, expected_size: Option<u64>) -> u64 {
+    let Ok(meta) = fs::metadata(part) else {
+        return 0;
+    };
+    if !meta.is_file() {
+        return 0;
+    }
+    let len = meta.len();
+    if len == 0 {
+        return 0;
+    }
+    if let Some(expected) = expected_size
+        && len >= expected
+    {
+        let _ = fs::remove_file(part);
+        return 0;
+    }
+    len
+}
+
 fn part_path(dest: &Path) -> PathBuf {
     let name = dest
         .file_name()
@@ -101,14 +124,20 @@ impl BatchReport {
 pub struct Downloader {
     client: Client,
     workers: usize,
+    /// Read cached files again instead of trusting their size.
+    verify: bool,
 }
 
 impl Downloader {
     pub fn new() -> Result<Self> {
-        Self::with_workers(DEFAULT_WORKERS)
+        Self::with_options(DEFAULT_WORKERS, true)
     }
 
     pub fn with_workers(workers: usize) -> Result<Self> {
+        Self::with_options(workers, true)
+    }
+
+    pub fn with_options(workers: usize, verify: bool) -> Result<Self> {
         let client = Client::builder()
             .timeout(Duration::from_secs(120))
             .connect_timeout(Duration::from_secs(20))
@@ -117,6 +146,7 @@ impl Downloader {
         Ok(Self {
             client,
             workers: workers.max(1),
+            verify,
         })
     }
 
@@ -171,15 +201,24 @@ impl Downloader {
             .unwrap_or_else(|| LauncherError::Other(format!("cannot download {}", task.url))))
     }
 
-    /// Check whether the destination already holds a valid file.
+    /// Check whether the destination already holds a valid file. Without
+    /// `verify` a matching file size is enough, which keeps a repeat sync
+    /// quick on a large cache.
     pub fn is_cached(&self, task: &DownloadTask) -> Result<bool> {
-        if !task.dest.is_file() {
+        let Ok(meta) = fs::metadata(&task.dest) else {
             return Ok(false);
+        };
+        if !meta.is_file() {
+            return Ok(false);
+        }
+        let size_fits = task.size.map(|size| meta.len() == size);
+        if !self.verify && size_fits == Some(true) {
+            return Ok(true);
         }
         match &task.sha1 {
             Some(expected) => Ok(sha1_file(&task.dest)?.eq_ignore_ascii_case(expected)),
             // Without a hash there is nothing to verify; keep the local file.
-            None => Ok(true),
+            None => Ok(size_fits != Some(false)),
         }
     }
 
@@ -243,19 +282,52 @@ impl Downloader {
     }
 
     fn download_once(&self, task: &DownloadTask) -> Result<()> {
+        self.download_from(task, true)
+    }
+
+    /// One download. A leftover part that the server refuses (416) is dropped
+    /// and fetched again from byte 0, so a stale part cannot block the file
+    /// forever.
+    fn download_from(&self, task: &DownloadTask, may_restart: bool) -> Result<()> {
         if let Some(parent) = task.dest.parent() {
             fs::create_dir_all(parent)?;
         }
         let part = part_path(&task.dest);
-        let _ = fs::remove_file(&part);
+        let resume_from = resume_offset(&part, task.size);
 
-        let response = self.client.get(&task.url).send()?.error_for_status()?;
-        let mut reader = response;
-        let mut writer = BufWriter::new(File::create(&part)?);
+        let mut request = self.client.get(&task.url);
+        if resume_from > 0 {
+            request = request.header(reqwest::header::RANGE, format!("bytes={resume_from}-"));
+        }
+        let response = request.send()?;
+        if response.status() == reqwest::StatusCode::RANGE_NOT_SATISFIABLE && may_restart {
+            let _ = fs::remove_file(&part);
+            return self.download_from(task, false);
+        }
+        let response = response.error_for_status()?;
+        let resumed = resume_from > 0 && response.status() == reqwest::StatusCode::PARTIAL_CONTENT;
+
         let mut hasher = Sha1::new();
         let mut total: u64 = 0;
         let mut buffer = [0u8; 64 * 1024];
+        // On a dropped connection the next attempt sends a Range header and
+        // adds to the same file, instead of starting at byte 0 again.
+        let mut writer = if resumed {
+            let mut existing = File::open(&part)?;
+            loop {
+                let read = existing.read(&mut buffer)?;
+                if read == 0 {
+                    break;
+                }
+                hasher.update(&buffer[..read]);
+                total += read as u64;
+            }
+            BufWriter::new(fs::OpenOptions::new().append(true).open(&part)?)
+        } else {
+            BufWriter::new(File::create(&part)?)
+        };
 
+        let mut reader = response;
         loop {
             let read = reader.read(&mut buffer)?;
             if read == 0 {
@@ -270,25 +342,25 @@ impl Downloader {
         drop(writer);
 
         let actual = hex::encode(hasher.finalize());
-        if let Some(expected) = &task.sha1 {
-            if !actual.eq_ignore_ascii_case(expected) {
-                let _ = fs::remove_file(&part);
-                return Err(LauncherError::Sha1Mismatch {
-                    path: task.display_dest(),
-                    expected: expected.clone(),
-                    actual,
-                });
-            }
+        if let Some(expected) = &task.sha1
+            && !actual.eq_ignore_ascii_case(expected)
+        {
+            let _ = fs::remove_file(&part);
+            return Err(LauncherError::Sha1Mismatch {
+                path: task.display_dest(),
+                expected: expected.clone(),
+                actual,
+            });
         }
-        if let Some(expected) = task.size {
-            if total != expected {
-                let _ = fs::remove_file(&part);
-                return Err(LauncherError::SizeMismatch {
-                    path: task.display_dest(),
-                    expected,
-                    actual: total,
-                });
-            }
+        if let Some(expected) = task.size
+            && total != expected
+        {
+            let _ = fs::remove_file(&part);
+            return Err(LauncherError::SizeMismatch {
+                path: task.display_dest(),
+                expected,
+                actual: total,
+            });
         }
 
         // Same directory, so the rename is atomic on Unix and replaces the
@@ -343,6 +415,117 @@ mod tests {
     fn part_path_keeps_the_name() {
         let part = part_path(Path::new("/tmp/cache/1.21.4.jar"));
         assert_eq!(part, PathBuf::from("/tmp/cache/1.21.4.jar.part"));
+    }
+
+    #[test]
+    fn a_part_as_large_as_the_file_is_dropped() {
+        let dir = std::env::temp_dir().join(format!(
+            "mc-offline-test-part-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let part = dir.join("asset.bin.part");
+
+        // Complete and too large parts are dropped, so the next try starts at 0.
+        fs::write(&part, vec![0u8; 10]).unwrap();
+        assert_eq!(resume_offset(&part, Some(10)), 0);
+        assert!(!part.exists(), "a complete part is removed");
+
+        fs::write(&part, vec![0u8; 12]).unwrap();
+        assert_eq!(resume_offset(&part, Some(10)), 0);
+        assert!(!part.exists(), "an oversized part is removed");
+
+        // A smaller part is kept and its length is the resume offset.
+        fs::write(&part, vec![0u8; 4]).unwrap();
+        assert_eq!(resume_offset(&part, Some(10)), 4);
+        assert!(part.is_file(), "a partial download stays for the resume");
+
+        assert_eq!(resume_offset(&part, None), 4);
+        fs::remove_file(&part).unwrap();
+        assert_eq!(resume_offset(&part, Some(10)), 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_416_answer_restarts_from_zero() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+
+        let dir = std::env::temp_dir().join(format!(
+            "mc-offline-test-416-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("asset.bin");
+        fs::write(part_path(&dest), b"stale").unwrap();
+
+        let body = b"fresh bytes".to_vec();
+        let expected = body.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let mut saw_range = false;
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buffer = [0u8; 4096];
+                let read = stream.read(&mut buffer).unwrap_or(0);
+                let request = String::from_utf8_lossy(&buffer[..read]).to_ascii_lowercase();
+                if request.contains("range:") {
+                    saw_range = true;
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\n\
+                          Connection: close\r\n\r\n",
+                    );
+                } else {
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        expected.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes());
+                    let _ = stream.write_all(&expected);
+                }
+                let _ = stream.flush();
+            }
+            saw_range
+        });
+
+        let downloader = Downloader::with_options(1, false).unwrap();
+        let task = DownloadTask::new(format!("http://127.0.0.1:{port}/asset.bin"), dest.clone());
+        downloader.ensure(&task, None).unwrap();
+
+        assert!(
+            server.join().unwrap(),
+            "the first request must ask for a range"
+        );
+        assert_eq!(fs::read(&dest).unwrap(), body);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn without_verify_a_matching_size_is_enough() {
+        let dir = std::env::temp_dir().join(format!(
+            "mc-offline-test-cached-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("asset.bin");
+        fs::write(&dest, b"wrong").unwrap();
+
+        let task = DownloadTask::new("https://example.invalid/asset", &dest)
+            .with_sha1(Some(sha1_bytes(b"right")))
+            .with_size(Some(5));
+        let quick = Downloader::with_options(1, false).unwrap();
+        assert!(quick.is_cached(&task).unwrap());
+
+        let careful = Downloader::with_options(1, true).unwrap();
+        assert!(!careful.is_cached(&task).unwrap());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

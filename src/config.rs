@@ -59,10 +59,10 @@ impl LauncherPaths {
     }
 
     pub fn default_data_dir() -> Result<PathBuf> {
-        if let Some(dir) = std::env::var_os(DATA_DIR_ENV) {
-            if !dir.is_empty() {
-                return Ok(PathBuf::from(dir));
-            }
+        if let Some(dir) = std::env::var_os(DATA_DIR_ENV)
+            && !dir.is_empty()
+        {
+            return Ok(PathBuf::from(dir));
         }
         Ok(base_data_dir()?.join(APP_DIR_NAME))
     }
@@ -169,10 +169,15 @@ impl LauncherPaths {
         Ok(config)
     }
 
+    /// Write the profile through a temporary file and a rename, so a crash
+    /// during the write keeps the old file.
     pub fn save_config(&self, config: &LauncherConfig) -> Result<()> {
         self.ensure()?;
         let text = toml::to_string_pretty(config)?;
-        fs::write(self.config_path(), text)?;
+        let target = self.config_path();
+        let temp = target.with_extension("toml.tmp");
+        fs::write(&temp, text)?;
+        fs::rename(&temp, &target)?;
         Ok(())
     }
 }
@@ -199,10 +204,10 @@ fn base_data_dir() -> Result<PathBuf> {
 
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
-        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
-            if !xdg.is_empty() {
-                return Ok(PathBuf::from(xdg));
-            }
+        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME")
+            && !xdg.is_empty()
+        {
+            return Ok(PathBuf::from(xdg));
         }
         let home = std::env::var_os("HOME").ok_or(LauncherError::NoDataDir)?;
         Ok(PathBuf::from(home).join(".local").join("share"))

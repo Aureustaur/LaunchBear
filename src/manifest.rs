@@ -121,15 +121,15 @@ pub struct OsRule {
 impl Rule {
     pub fn matches(&self, platform: &Platform) -> bool {
         if let Some(os) = &self.os {
-            if let Some(name) = &os.name {
-                if normalize_os(name) != platform.os {
-                    return false;
-                }
+            if let Some(name) = &os.name
+                && normalize_os(name) != platform.os
+            {
+                return false;
             }
-            if let Some(arch) = &os.arch {
-                if normalize_arch(arch) != platform.arch {
-                    return false;
-                }
+            if let Some(arch) = &os.arch
+                && normalize_arch(arch) != platform.arch
+            {
+                return false;
             }
         }
         if let Some(features) = &self.features {
@@ -326,44 +326,43 @@ impl VersionDetails {
             if !lib.applies(platform) {
                 continue;
             }
-            if let Some(artifact) = lib.artifact() {
-                if let Some(rel_path) = artifact.path.clone().or_else(|| lib.maven_rel_path()) {
-                    push_unique(
-                        &mut out,
-                        ResolvedLibrary {
-                            rel_path,
-                            url: artifact.url.clone(),
-                            sha1: artifact.sha1.clone(),
-                            size: artifact.size,
-                            native: false,
-                            exclude: Vec::new(),
-                        },
-                    );
-                }
+            if let Some(artifact) = lib.artifact()
+                && let Some(rel_path) = artifact.path.clone().or_else(|| lib.maven_rel_path())
+            {
+                push_unique(
+                    &mut out,
+                    ResolvedLibrary {
+                        rel_path,
+                        url: artifact.url.clone(),
+                        sha1: artifact.sha1.clone(),
+                        size: artifact.size,
+                        native: false,
+                        exclude: Vec::new(),
+                    },
+                );
             }
-            if let Some((classifier, artifact)) = lib.native_artifact(platform) {
-                if let Some(rel_path) = artifact
+            if let Some((classifier, artifact)) = lib.native_artifact(platform)
+                && let Some(rel_path) = artifact
                     .path
                     .clone()
                     .or_else(|| lib.native_rel_path(&classifier))
-                {
-                    let exclude = lib
-                        .extract
-                        .as_ref()
-                        .and_then(|extract| extract.exclude.clone())
-                        .unwrap_or_default();
-                    push_unique(
-                        &mut out,
-                        ResolvedLibrary {
-                            rel_path,
-                            url: artifact.url.clone(),
-                            sha1: artifact.sha1.clone(),
-                            size: artifact.size,
-                            native: true,
-                            exclude,
-                        },
-                    );
-                }
+            {
+                let exclude = lib
+                    .extract
+                    .as_ref()
+                    .and_then(|extract| extract.exclude.clone())
+                    .unwrap_or_default();
+                push_unique(
+                    &mut out,
+                    ResolvedLibrary {
+                        rel_path,
+                        url: artifact.url.clone(),
+                        sha1: artifact.sha1.clone(),
+                        size: artifact.size,
+                        native: true,
+                        exclude,
+                    },
+                );
             }
         }
         out

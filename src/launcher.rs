@@ -9,7 +9,7 @@ use crate::config::LauncherPaths;
 use crate::error::{LauncherError, Result};
 use crate::manifest::{Platform, VersionDetails};
 
-pub const LAUNCHER_BRAND: &str = "mc-offline-launcher";
+pub const LAUNCHER_BRAND: &str = "LaunchBear";
 
 /// User-chosen values for one launch.
 #[derive(Debug, Clone)]
@@ -311,7 +311,7 @@ pub fn parse_java_version(text: &str) -> Option<u32> {
     let rest = &text[start..];
     let end = rest.find('"')?;
     let version = &rest[..end];
-    let mut parts = version.split(|c: char| c == '.' || c == '_' || c == '-' || c == '+');
+    let mut parts = version.split(['.', '_', '-', '+']);
     let first: u32 = parts.next()?.parse().ok()?;
     if first == 1 {
         parts.next()?.parse().ok()
@@ -354,10 +354,10 @@ fn java_exe() -> &'static str {
 /// system, and `java` on `PATH`.
 fn java_candidates() -> Vec<PathBuf> {
     let mut candidates: Vec<PathBuf> = vec![PathBuf::from(java_exe())];
-    if let Some(home) = std::env::var_os("JAVA_HOME") {
-        if !home.is_empty() {
-            candidates.push(PathBuf::from(home).join("bin").join(java_exe()));
-        }
+    if let Some(home) = std::env::var_os("JAVA_HOME")
+        && !home.is_empty()
+    {
+        candidates.push(PathBuf::from(home).join("bin").join(java_exe()));
     }
     for root in ["/usr/lib/jvm", "/usr/java", "/opt"] {
         let Ok(entries) = fs::read_dir(root) else {

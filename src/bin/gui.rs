@@ -225,11 +225,18 @@ impl GuiApp {
             return;
         }
 
-        let port = self
-            .port_text
-            .trim()
-            .parse::<u16>()
-            .unwrap_or(self.config.server_port);
+        let port_text = self.port_text.trim().to_string();
+        let port = if port_text.is_empty() {
+            self.config.server_port
+        } else {
+            match port_text.parse::<u16>() {
+                Ok(port) => port,
+                Err(_) => {
+                    self.status = Status::Failed("Port must be a number.".to_string());
+                    return;
+                }
+            }
+        };
         let server_ip = self.server_text.trim().to_string();
         let server = if server_ip.is_empty() {
             None
@@ -374,7 +381,7 @@ impl GuiApp {
                 let progress = move |message: &str| {
                     let _ = progress_sender.send(InstallEvent::Progress(message.to_string()));
                 };
-                match sync_with_progress(&paths, &id, 8, &progress) {
+                match sync_with_progress(&paths, &id, 8, false, &progress) {
                     Ok(report) => {
                         let error = if report.failures.is_empty() {
                             None
@@ -602,13 +609,12 @@ impl GuiApp {
                 .add_enabled(selected.is_some(), egui::Button::new("Save as default"))
                 .on_hover_text("Write this version to config.toml")
                 .clicked()
+                && let Some(id) = selected.clone()
             {
-                if let Some(id) = selected.clone() {
-                    self.config.default_version = Some(id.clone());
-                    match self.paths.save_config(&self.config) {
-                        Ok(()) => self.info = Some(format!("{id} is the default version now.")),
-                        Err(err) => self.status = Status::Failed(err.to_string()),
-                    }
+                self.config.default_version = Some(id.clone());
+                match self.paths.save_config(&self.config) {
+                    Ok(()) => self.info = Some(format!("{id} is the default version now.")),
+                    Err(err) => self.status = Status::Failed(err.to_string()),
                 }
             }
             let text = match (&selected, confirm) {
@@ -616,7 +622,10 @@ impl GuiApp {
                 _ => "Remove version".to_string(),
             };
             if ui
-                .add_enabled(selected.is_some(), egui::Button::new(text))
+                .add_enabled(
+                    selected.is_some() && self.game.is_none(),
+                    egui::Button::new(text),
+                )
                 .on_hover_text("Delete this version; shared libraries and assets stay")
                 .clicked()
             {
@@ -631,7 +640,10 @@ impl GuiApp {
                 })
                 .unwrap_or_else(|| "No .minecraft folder found on this computer".to_string());
             if ui
-                .add_enabled(!self.importing, egui::Button::new("Import from .minecraft"))
+                .add_enabled(
+                    !self.importing && self.game.is_none(),
+                    egui::Button::new("Import from .minecraft"),
+                )
                 .on_hover_text(import_hint)
                 .clicked()
             {

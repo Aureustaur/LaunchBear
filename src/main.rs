@@ -41,6 +41,10 @@ enum Command {
         /// Parallel download workers
         #[arg(long, default_value_t = 8, value_name = "N")]
         workers: usize,
+
+        /// Read every cached file again instead of trusting its size
+        #[arg(long)]
+        verify: bool,
     },
 
     /// Start Minecraft without any network access
@@ -146,7 +150,11 @@ fn run(cli: Cli) -> Result<ExitCode> {
         .context("cannot resolve the data directory")?;
 
     match cli.command {
-        Command::Sync { version, workers } => run_sync(&paths, &version, workers),
+        Command::Sync {
+            version,
+            workers,
+            verify,
+        } => run_sync(&paths, &version, workers, verify),
         Command::Launch {
             version,
             username,
@@ -184,10 +192,15 @@ fn run(cli: Cli) -> Result<ExitCode> {
     }
 }
 
-fn run_sync(paths: &LauncherPaths, version: &str, workers: usize) -> Result<ExitCode> {
+fn run_sync(
+    paths: &LauncherPaths,
+    version: &str,
+    workers: usize,
+    verify: bool,
+) -> Result<ExitCode> {
     println!("Data directory: {}", paths.data_dir().display());
     println!("Syncing Minecraft {version} ...");
-    let report = sync(paths, version, workers)?;
+    let report = sync(paths, version, workers, verify)?;
 
     println!(
         "Minecraft {}: {} downloaded, {} already cached",
@@ -196,11 +209,20 @@ fn run_sync(paths: &LauncherPaths, version: &str, workers: usize) -> Result<Exit
     if report.natives_extracted > 0 {
         println!("Extracted {} native file(s)", report.natives_extracted);
     }
+    if let Some(warning) = &report.java_warning {
+        eprintln!("warning: {warning}");
+    }
     if report.failures.is_empty() {
         println!(
             "Cache is complete. `mc-offline launch --version {}` works offline.",
             report.version
         );
+        if report.java_warning.is_some() {
+            eprintln!(
+                "The game files are complete, but no fitting Java is in the cache. A local Java \
+                 still works."
+            );
+        }
         Ok(ExitCode::SUCCESS)
     } else {
         eprintln!("{} file(s) failed:", report.failures.len());
@@ -353,12 +375,13 @@ fn run_remove(paths: &LauncherPaths, version: Vec<String>, partial: bool) -> Res
 
     // A removed version must not stay the default, or `launch` fails.
     let mut config = paths.load_config()?;
-    if let Some(default) = config.default_version.clone() {
-        if targets.contains(&default) && !paths.version_dir(&default).is_dir() {
-            config.default_version = None;
-            paths.save_config(&config)?;
-            println!("Cleared default_version, because {default} is no longer cached.");
-        }
+    if let Some(default) = config.default_version.clone()
+        && targets.contains(&default)
+        && !paths.version_dir(&default).is_dir()
+    {
+        config.default_version = None;
+        paths.save_config(&config)?;
+        println!("Cleared default_version, because {default} is no longer cached.");
     }
 
     if failed > 0 {
@@ -386,17 +409,15 @@ fn run_versions(paths: &LauncherPaths, snapshots: bool, limit: usize) -> Result<
         .collect();
 
     println!(
-        "{:<16} {:<10} {:<12} {}",
-        "VERSION", "TYPE", "RELEASED", "INSTALLED"
+        "{:<16} {:<10} {:<12} INSTALLED",
+        "VERSION", "TYPE", "RELEASED"
     );
-    let mut shown = 0usize;
+    let limit = if limit == 0 { usize::MAX } else { limit };
     for version in remote
         .iter()
         .filter(|version| snapshots || version.kind == "release")
+        .take(limit)
     {
-        if limit > 0 && shown >= limit {
-            break;
-        }
         let date = version
             .release_time
             .as_deref()
@@ -413,7 +434,6 @@ fn run_versions(paths: &LauncherPaths, snapshots: bool, limit: usize) -> Result<
             "{:<16} {:<10} {:<12} {}",
             version.id, version.kind, date, marker
         );
-        shown += 1;
     }
     println!();
     println!("Install a version with: mc-offline sync --version <VERSION>");
@@ -429,8 +449,8 @@ fn run_list(paths: &LauncherPaths) -> Result<ExitCode> {
     }
 
     println!(
-        "{:<14} {:<10} {:>10} {:>7}  {}",
-        "VERSION", "TYPE", "CLIENT", "JAVA", "READY"
+        "{:<14} {:<10} {:>10} {:>7}  READY",
+        "VERSION", "TYPE", "CLIENT", "JAVA"
     );
     for CachedVersion {
         id,

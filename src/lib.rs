@@ -32,6 +32,8 @@ pub struct SyncReport {
     pub skipped: usize,
     pub natives_extracted: usize,
     pub failures: Vec<String>,
+    /// Set when the game files are fine but no fitting Java is in the cache.
+    pub java_warning: Option<String>,
 }
 
 impl SyncReport {
@@ -57,8 +59,13 @@ impl SyncReport {
 /// Download a version, its client jar, libraries, native jars and assets into
 /// the cache. Files that already match their SHA1 are skipped, so running this
 /// again after a dropped connection only fetches what is missing.
-pub fn sync(paths: &LauncherPaths, version_input: &str, workers: usize) -> Result<SyncReport> {
-    sync_with_progress(paths, version_input, workers, &|_| {})
+pub fn sync(
+    paths: &LauncherPaths,
+    version_input: &str,
+    workers: usize,
+    verify: bool,
+) -> Result<SyncReport> {
+    sync_with_progress(paths, version_input, workers, verify, &|_| {})
 }
 
 /// Like [`sync`], and reports each long step to `progress` before it starts.
@@ -67,10 +74,11 @@ pub fn sync_with_progress(
     paths: &LauncherPaths,
     version_input: &str,
     workers: usize,
+    verify: bool,
     progress: &dyn Fn(&str),
 ) -> Result<SyncReport> {
     paths.ensure()?;
-    let downloader = Downloader::with_workers(workers)?;
+    let downloader = Downloader::with_options(workers, verify)?;
 
     let manifest: VersionManifest =
         serde_json::from_slice(&downloader.get_bytes(VERSION_MANIFEST_URL)?)?;
@@ -184,9 +192,12 @@ pub fn sync_with_progress(
             progress(&format!("{version_id}: Java {required} runtime"));
             match java_runtime::ensure_java_runtime(paths, required, progress) {
                 Ok(java) => progress(&format!("{version_id}: Java {required} at {java}")),
-                Err(err) => report.failures.push(format!(
-                    "Java {required}: {err}; install a Java {required} by hand or run sync again"
-                )),
+                Err(err) => {
+                    report.java_warning = Some(format!(
+                        "Java {required} is not in the cache: {err}; install a Java {required} by \
+                         hand or run sync again"
+                    ))
+                }
             }
         }
     }
@@ -204,14 +215,14 @@ pub fn choose_java(paths: &LauncherPaths, configured: &str, required: Option<u32
     if choice.found == Some(required) {
         return choice;
     }
-    if let Some(cached) = java_runtime::cached_java(paths, required) {
-        if launcher::java_major_version(&cached) == Some(required) {
-            return JavaChoice {
-                java: cached,
-                found: Some(required),
-                required: Some(required),
-            };
-        }
+    if let Some(cached) = java_runtime::cached_java(paths, required)
+        && launcher::java_major_version(&cached) == Some(required)
+    {
+        return JavaChoice {
+            java: cached,
+            found: Some(required),
+            required: Some(required),
+        };
     }
     choice
 }
@@ -246,14 +257,52 @@ pub fn remove_version(paths: &LauncherPaths, version_id: &str) -> Result<RemoveR
         return Err(LauncherError::VersionNotCached(id.to_string()));
     }
 
+    let asset_index = fs::read(paths.version_json(id))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<VersionDetails>(&bytes).ok())
+        .map(|details| details.asset_index.id);
+
     let (files, dirs, freed_bytes) = dir_size(&dir)?;
     fs::remove_dir_all(&dir)?;
+
+    // The named asset copy of an old version is useless without it.
+    if let Some(index) = asset_index
+        && !index.is_empty()
+        && !asset_index_in_use(paths, &index)?
+    {
+        let _ = fs::remove_dir_all(paths.assets_virtual_dir(&index));
+    }
+
     Ok(RemoveReport {
         version: id.to_string(),
         files,
         dirs,
         freed_bytes,
     })
+}
+
+/// True when a cached version still reads this asset index by name.
+fn asset_index_in_use(paths: &LauncherPaths, index_id: &str) -> Result<bool> {
+    let Ok(entries) = fs::read_dir(paths.versions_dir()) else {
+        return Ok(false);
+    };
+    for entry in entries.filter_map(|entry| entry.ok()) {
+        let id = entry.file_name().to_string_lossy().into_owned();
+        if !entry.path().is_dir() {
+            continue;
+        }
+        let json = paths.version_json(&id);
+        let Ok(bytes) = fs::read(json) else {
+            continue;
+        };
+        let Ok(details) = serde_json::from_slice::<VersionDetails>(&bytes) else {
+            continue;
+        };
+        if details.asset_index.id == index_id {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Copy the objects of an old `virtual` asset index to named files, so the
@@ -313,8 +362,15 @@ pub fn find_minecraft_dir() -> Option<PathBuf> {
         home.map(|home| vec![PathBuf::from(home).join("Library/Application Support/minecraft")])
             .unwrap_or_default()
     } else {
-        home.map(|home| vec![PathBuf::from(home).join(".minecraft")])
-            .unwrap_or_default()
+        // The normal folder, plus the one the Flatpak build of Minecraft uses.
+        home.map(|home| {
+            let home = PathBuf::from(home);
+            vec![
+                home.join(".minecraft"),
+                home.join(".var/app/com.mojang.Minecraft/.minecraft"),
+            ]
+        })
+        .unwrap_or_default()
     };
     candidates.into_iter().find(|dir| dir.is_dir())
 }
@@ -337,10 +393,10 @@ pub fn import_minecraft_data(source: &Path, game_dir: &Path) -> Result<ImportRep
 
     // The player name lives in launcher_accounts.json, next to the tokens.
     // Only the name is read; no account data is copied.
-    if let Ok(bytes) = fs::read(source.join("launcher_accounts.json")) {
-        if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) {
-            report.username = account_name(&value);
-        }
+    if let Ok(bytes) = fs::read(source.join("launcher_accounts.json"))
+        && let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes)
+    {
+        report.username = account_name(&value);
     }
 
     report.options =
@@ -392,10 +448,10 @@ fn account_name(value: &serde_json::Value) -> Option<String> {
             continue;
         };
         for profile in profiles.values() {
-            if let Some(name) = profile.get("name").and_then(|name| name.as_str()) {
-                if !name.is_empty() {
-                    return Some(name.to_string());
-                }
+            if let Some(name) = profile.get("name").and_then(|name| name.as_str())
+                && !name.is_empty()
+            {
+                return Some(name.to_string());
             }
         }
     }
@@ -421,7 +477,16 @@ fn copy_child_dirs(from: &Path, to: &Path) -> Result<(usize, usize)> {
     let mut copied = 0usize;
     let mut skipped = 0usize;
     for entry in entries.filter_map(|entry| entry.ok()) {
-        if !entry.path().is_dir() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        // Links are not followed: a loop or a link to a huge folder would
+        // make the import run away.
+        if file_type.is_symlink() {
+            skipped += 1;
+            continue;
+        }
+        if !file_type.is_dir() {
             continue;
         }
         let target = to.join(entry.file_name());
@@ -429,7 +494,7 @@ fn copy_child_dirs(from: &Path, to: &Path) -> Result<(usize, usize)> {
             skipped += 1;
             continue;
         }
-        copy_tree(&entry.path(), &target)?;
+        copy_tree(&entry.path(), &target, 0)?;
         copied += 1;
     }
     Ok((copied, skipped))
@@ -444,13 +509,20 @@ fn copy_children(from: &Path, to: &Path) -> Result<(usize, usize)> {
     let mut copied = 0usize;
     let mut skipped = 0usize;
     for entry in entries.filter_map(|entry| entry.ok()) {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_symlink() {
+            skipped += 1;
+            continue;
+        }
         let target = to.join(entry.file_name());
         if target.exists() {
             skipped += 1;
             continue;
         }
-        if entry.path().is_dir() {
-            copy_tree(&entry.path(), &target)?;
+        if file_type.is_dir() {
+            copy_tree(&entry.path(), &target, 0)?;
         } else {
             fs::copy(entry.path(), target)?;
         }
@@ -459,13 +531,22 @@ fn copy_children(from: &Path, to: &Path) -> Result<(usize, usize)> {
     Ok((copied, skipped))
 }
 
-fn copy_tree(from: &Path, to: &Path) -> Result<()> {
+fn copy_tree(from: &Path, to: &Path, depth: usize) -> Result<()> {
+    if depth > 32 {
+        return Ok(());
+    }
     fs::create_dir_all(to)?;
     for entry in fs::read_dir(from)? {
         let entry = entry?;
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_symlink() {
+            continue;
+        }
         let target = to.join(entry.file_name());
-        if entry.path().is_dir() {
-            copy_tree(&entry.path(), &target)?;
+        if file_type.is_dir() {
+            copy_tree(&entry.path(), &target, depth + 1)?;
         } else {
             fs::copy(entry.path(), target)?;
         }
@@ -481,7 +562,10 @@ fn copy_child_files(from: &Path, to: &Path) -> Result<(usize, usize)> {
     let mut copied = 0usize;
     let mut skipped = 0usize;
     for entry in entries.filter_map(|entry| entry.ok()) {
-        if !entry.path().is_file() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_symlink() || !file_type.is_file() {
             continue;
         }
         let target = to.join(entry.file_name());
@@ -875,6 +959,69 @@ mod tests {
         );
         assert!(!again.options);
         assert_eq!(fs::read(game.join("options.txt")).unwrap(), b"fov:1.0\n");
+        let _ = fs::remove_dir_all(paths.data_dir());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn import_skips_symlinks() {
+        let paths = temp_paths("import-links");
+        paths.ensure().unwrap();
+        let source = paths.data_dir().join("old-minecraft");
+        fs::create_dir_all(source.join("saves/Real World")).unwrap();
+        fs::write(source.join("saves/Real World/level.dat"), b"level").unwrap();
+        let outside = paths.data_dir().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("data.bin"), b"outside").unwrap();
+        std::os::unix::fs::symlink(&outside, source.join("saves/Linked")).unwrap();
+
+        let game = paths.data_dir().join("game");
+        let report = import_minecraft_data(&source, &game).unwrap();
+        assert_eq!(report.saves, 1);
+        assert_eq!(report.skipped, 1);
+        assert!(game.join("saves/Real World/level.dat").is_file());
+        assert!(!game.join("saves/Linked").exists());
+        let _ = fs::remove_dir_all(paths.data_dir());
+    }
+
+    #[test]
+    fn remove_drops_the_named_assets_of_the_last_user() {
+        let paths = temp_paths("remove-virtual");
+        paths.ensure().unwrap();
+        fs::create_dir_all(paths.version_dir("1.5.2")).unwrap();
+        fs::write(
+            paths.version_json("1.5.2"),
+            br#"{"id":"1.5.2","mainClass":"a","assetIndex":{"id":"legacy","url":"u"},"downloads":{"client":{"url":"u"}}}"#,
+        )
+        .unwrap();
+        fs::write(paths.version_jar("1.5.2"), b"jar").unwrap();
+        let names = paths
+            .assets_virtual_dir("legacy")
+            .join("icons/icon_16x16.png");
+        fs::create_dir_all(names.parent().unwrap()).unwrap();
+        fs::write(&names, b"png").unwrap();
+
+        remove_version(&paths, "1.5.2").unwrap();
+        assert!(!paths.assets_virtual_dir("legacy").exists());
+        let _ = fs::remove_dir_all(paths.data_dir());
+    }
+
+    #[test]
+    fn remove_keeps_named_assets_another_version_uses() {
+        let paths = temp_paths("remove-virtual-shared");
+        paths.ensure().unwrap();
+        for id in ["1.5.2", "1.5.1"] {
+            fs::create_dir_all(paths.version_dir(id)).unwrap();
+            let json = format!(
+                r#"{{"id":"{id}","mainClass":"a","assetIndex":{{"id":"legacy","url":"u"}},"downloads":{{"client":{{"url":"u"}}}}}}"#
+            );
+            fs::write(paths.version_json(id), json).unwrap();
+            fs::write(paths.version_jar(id), b"jar").unwrap();
+        }
+        fs::create_dir_all(paths.assets_virtual_dir("legacy")).unwrap();
+
+        remove_version(&paths, "1.5.2").unwrap();
+        assert!(paths.assets_virtual_dir("legacy").is_dir());
         let _ = fs::remove_dir_all(paths.data_dir());
     }
 

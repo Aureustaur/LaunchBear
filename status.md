@@ -1,17 +1,18 @@
 # Status
 
-Last update: after the gap-closing work (remove command, Java choice, old
-versions, real server test). Not committed yet.
+Last update: after the review fixes (data safety, messages, resume, quick
+repeat sync). Not committed yet.
 
 ## What this project is
 
-`mc-offline-launcher` is a Minecraft Java launcher that works without a network
-after one download. It follows `antigravity_project_specification.md`.
+LaunchBear is a Minecraft Java launcher that works without a network after one
+download. The code lives at <https://github.com/Aureustaur/launchbear>. It
+follows `antigravity_project_specification.md`.
 
-Two programs share one library:
+Two programs share one library, the crate `mc-offline-launcher`:
 
 - `mc-offline` — the command line tool.
-- `mc-offline-gui` — a small window called LaunchBear.
+- `mc-offline-gui` — the window, named LaunchBear.
 
 ## Where it is now
 
@@ -42,7 +43,7 @@ modern version, an old version, and a real server.
 
 ### What was checked
 
-- 26 unit tests pass. The release build passes.
+- 37 unit tests pass. The release build passes.
 - `1.21.4`: 4114 files (506 MiB), second run downloaded nothing, game started
   with no network.
 - `1.20.1`: 3632 files (710 MiB). The Install tab fetched and marked it, the
@@ -94,15 +95,50 @@ modern version, an old version, and a real server.
 - Icon: `~/.local/share/icons/hicolor/256x256/apps/launchbear.png`.
 - Cache: `~/.local/share/mc-offline-launcher`, with `1.21.4` in it.
 
+### Review fixes
+
+- The window's **Remove version** and **Import from .minecraft** buttons are
+off while a game runs, like the Install tab buttons.
+- The import skips symbolic links and stops after 32 folder levels, so a link
+  cannot pull in a large folder or loop.
+- `config.toml` is written to a temporary file and then renamed, so a crash
+  keeps the old profile.
+- A Java fetch failure is a warning now, not a file failure. `sync` says
+  `warning: Java 21 is not in the cache: ...` and still calls the cache
+  complete.
+- Downloads resume: a dropped connection leaves `name.part`, and the next
+  attempt sends `Range: bytes=<len>-` and appends. A part that is as large as
+  the file, or larger, is dropped so the download starts at byte 0. A `416`
+  answer from the server also drops the part and retries from byte 0. A local
+  test server answers the first request with `416` and the second with the
+  file; the file ends up correct.
+- A port that is not a number shows `Port must be a number.` instead of using
+  the saved port.
+- `remove` also deletes `assets/virtual/<index>/` when no cached version uses
+  that index.
+- `find_minecraft_dir` checks `~/.var/app/com.mojang.Minecraft/.minecraft`
+  too, the folder of the Flatpak build.
+- `sync` trusts a cached file when its size matches. On the 1.21.11 cache
+  (4657 files) a repeat sync took 1.02 s wall with 0.13 s user time before,
+  and 0.57 s wall with 0.49 s user time with `--verify`. Wall time is mostly
+  the manifest download.
+- The game brand is `LaunchBear` now, so the game log and the command line
+  greeting use that name.
+- `cargo clippy --all-targets` reports no warnings. The collapsible `if`
+  blocks, the empty format strings and the loop counter in `versions` are
+  gone; `versions --limit N` still prints N rows.
+
 ### Git
 
-`main` has three commits: `ebc6bb6`, `11399ac`, `21a1f6c`. The work in this
-file is not committed. Nothing is pushed.
+`main` is public at <https://github.com/Aureustaur/launchbear>. The review
+fixes are not committed yet.
 
 ## Known gaps
 
-- The window was only used on a virtual display, never on the real desktop.
-  Somebody should start it from the menu and look at it.
+- The window was looked at on the real desktop, but the new buttons and the
+  port message were only checked on a virtual display.
+- Download resume was only tried against a local test server, never on a
+  real dropped connection.
 - A Java download needs about 200 MiB and a stable network. When the download
   fails, `sync` reports it and the warning names the missing Java.
 - The client still tries Mojang session servers for a moment before it plays

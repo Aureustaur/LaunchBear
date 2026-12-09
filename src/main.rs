@@ -438,6 +438,7 @@ fn run_list(paths: &LauncherPaths) -> Result<ExitCode> {
         java_major,
         jar_bytes,
         ready,
+        ..
     } in versions
     {
         println!(

@@ -33,7 +33,8 @@ modern version, an old version, and a real server.
 ### Window
 
 - **Play tab**: user name, version, server address and port, **Play Offline**,
-  **Save as default** and **Remove version** (two clicks).
+  **Save as default** and **Remove version** (two clicks). A **Disk use** list
+  shows the size of each cached version and Java runtime, with the total.
 - **Install versions tab**: the Mojang list with dates and installed markers,
   and a background download for the checked versions.
 
@@ -56,6 +57,9 @@ modern version, an old version, and a real server.
 - `remove --version 1.20.1` deleted the folder and cleared `default_version`.
   A path such as `../config.toml` is refused. `remove --partial` deleted a
   half download.
+- The window's Disk use list showed `1.20.1 (selected) 2.4 MiB`,
+  `1.5.2 586 KiB`, `Java 17 3.8 MiB` and `Java 21 (unused) 1.4 MiB` with a
+  total, then followed the cache when a runtime folder was added.
 - `remove` also deleted Java runtimes that no cached version needs: with
   `1.21.4` (Java 21) and `1.5.2` (Java 8) cached, removing `1.21.4` dropped
   Java 17 and 21 and kept Java 8; removing `1.5.2` dropped Java 8.
@@ -90,4 +94,5 @@ file is not committed. Nothing is pushed.
 
 1. Start `mc-offline-gui` from the menu and check the window on the real screen.
 2. Let `remove` take several versions at once from the window list.
-3. Add a size column to the Play tab, so disk use is clear before a removal.
+3. Show the size of a version on its row in the Install list before it is
+   downloaded.

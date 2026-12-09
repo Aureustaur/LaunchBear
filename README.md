@@ -54,7 +54,8 @@ Start it with `mc-offline-gui` or from the menu entry.
 - **Play** tab: user name, version, server address and port, and the
   **Play Offline** button. **Save as default** keeps the version in
   `config.toml`. **Remove version** deletes the selected version after a second
-  click.
+  click. **Disk use** lists every cached version and Java runtime with its
+  size, marks a runtime that no version needs, and shows the total.
 - **Install versions** tab: the Mojang list with a date and an installed
   marker. Check the versions you want and press **Install**.
 

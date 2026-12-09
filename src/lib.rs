@@ -287,6 +287,44 @@ pub fn materialize_virtual_assets(
     Ok(written)
 }
 
+/// A Java runtime in the cache, with the space it takes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JavaRuntime {
+    pub major: u32,
+    pub bytes: u64,
+}
+
+/// Java runtimes in the cache, smallest major first.
+pub fn list_java_runtimes(paths: &LauncherPaths) -> Result<Vec<JavaRuntime>> {
+    let dir = paths.java_dir();
+    let mut runtimes: Vec<JavaRuntime> = Vec::new();
+    if !dir.is_dir() {
+        return Ok(runtimes);
+    }
+    let mut entries: Vec<PathBuf> = fs::read_dir(&dir)?
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .collect();
+    entries.sort();
+    for entry in entries {
+        let Some(major) = entry
+            .file_name()
+            .and_then(|name| name.to_string_lossy().parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if !entry.is_dir() {
+            continue;
+        }
+        let bytes = dir_size(&entry)
+            .map(|(_files, _dirs, bytes)| bytes)
+            .unwrap_or(0);
+        runtimes.push(JavaRuntime { major, bytes });
+    }
+    runtimes.sort_by_key(|runtime| runtime.major);
+    Ok(runtimes)
+}
+
 /// A Java runtime that `remove` deleted from the cache.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemovedJava {
@@ -404,6 +442,8 @@ pub struct CachedVersion {
     pub kind: Option<String>,
     pub java_major: Option<u32>,
     pub jar_bytes: u64,
+    /// Size of the whole `versions/<id>/` folder, natives included.
+    pub disk_bytes: u64,
     pub ready: bool,
 }
 
@@ -441,11 +481,15 @@ pub fn list_cached(paths: &LauncherPaths) -> Result<Vec<CachedVersion>> {
         };
         let jar = paths.version_jar(&id);
         let jar_bytes = fs::metadata(&jar).map(|meta| meta.len()).unwrap_or(0);
+        let disk_bytes = dir_size(&entry)
+            .map(|(_files, _dirs, bytes)| bytes)
+            .unwrap_or(0);
         versions.push(CachedVersion {
             id,
             kind: details.kind,
             java_major: details.java_version.as_ref().map(|java| java.major_version),
             jar_bytes,
+            disk_bytes,
             ready: jar.is_file() && jar_bytes > 0,
         });
     }
@@ -577,6 +621,32 @@ mod tests {
         for bad in ["", "..", ".", "../1.21.4", "a/b", "a\\b", "/etc", ".hidden"] {
             assert!(!is_valid_version_id(bad), "{bad} should be invalid");
         }
+    }
+
+    #[test]
+    fn versions_and_runtimes_report_their_size() {
+        let paths = temp_paths("sizes");
+        paths.ensure().unwrap();
+        fs::create_dir_all(paths.version_dir("1.21.4")).unwrap();
+        fs::write(
+            paths.version_json("1.21.4"),
+            br#"{"id":"1.21.4","mainClass":"a","assetIndex":{"id":"1","url":"u"},"downloads":{"client":{"url":"u"}},"javaVersion":{"majorVersion":21}}"#,
+        )
+        .unwrap();
+        fs::write(paths.version_jar("1.21.4"), vec![0u8; 5000]).unwrap();
+
+        let cached = list_cached(&paths).unwrap();
+        assert_eq!(cached.len(), 1);
+        assert!(cached[0].disk_bytes >= 5000);
+
+        let bin = paths.java_runtime_bin(21);
+        fs::create_dir_all(bin.parent().unwrap()).unwrap();
+        fs::write(&bin, vec![0u8; 3000]).unwrap();
+        let runtimes = list_java_runtimes(&paths).unwrap();
+        assert_eq!(runtimes.len(), 1);
+        assert_eq!(runtimes[0].major, 21);
+        assert!(runtimes[0].bytes >= 3000);
+        let _ = fs::remove_dir_all(paths.data_dir());
     }
 
     #[test]

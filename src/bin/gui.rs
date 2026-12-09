@@ -12,8 +12,9 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 use mc_offline_launcher::config::{LauncherConfig, LauncherPaths};
 use mc_offline_launcher::{
-    CachedVersion, LaunchRequest, RemoteVersion, build_launch_plan, choose_java, list_cached,
-    remote_version_list, remove_unused_java, remove_version, sync_with_progress,
+    CachedVersion, JavaRuntime, LEGACY_JAVA_MAJOR, LaunchRequest, RemoteVersion, build_launch_plan,
+    choose_java, list_cached, list_java_runtimes, remote_version_list, remove_unused_java,
+    remove_version, sync_with_progress,
 };
 
 /// The logo is compiled into the binary, so the window needs no extra file.
@@ -83,6 +84,8 @@ struct GuiApp {
     install_rx: Option<Receiver<InstallEvent>>,
     remove_confirm: Option<String>,
     info: Option<String>,
+    java_runtimes: Vec<JavaRuntime>,
+    needed_majors: HashSet<u32>,
 }
 
 /// Dropdown text for one cached version.
@@ -145,6 +148,8 @@ impl GuiApp {
             install_rx: None,
             remove_confirm: None,
             info: None,
+            java_runtimes: Vec::new(),
+            needed_majors: HashSet::new(),
         };
         app.refresh_versions();
         app.load_remote();
@@ -154,6 +159,12 @@ impl GuiApp {
     /// Read the cache again. Local files only.
     fn refresh_versions(&mut self) {
         self.versions = list_cached(&self.paths).unwrap_or_default();
+        self.java_runtimes = list_java_runtimes(&self.paths).unwrap_or_default();
+        self.needed_majors = self
+            .versions
+            .iter()
+            .map(|version| version.java_major.unwrap_or(LEGACY_JAVA_MAJOR))
+            .collect();
         self.last_refresh = Instant::now();
 
         let still_there = self
@@ -571,6 +582,8 @@ impl GuiApp {
             ui.label(egui::RichText::new(text).color(egui::Color32::from_rgb(130, 190, 130)));
         }
 
+        self.disk_use(ui);
+
         if self.versions.is_empty() {
             ui.add_space(6.0);
             ui.label("No cached version yet. Open the Install tab and add one.");
@@ -607,6 +620,55 @@ impl GuiApp {
                 ui.label(egui::RichText::new(message).color(egui::Color32::from_rgb(220, 80, 80)));
             }
         }
+    }
+
+    /// Space each cached version and Java runtime takes, before a removal.
+    fn disk_use(&mut self, ui: &mut egui::Ui) {
+        if self.versions.is_empty() && self.java_runtimes.is_empty() {
+            return;
+        }
+        let versions = self.versions.clone();
+        let runtimes = self.java_runtimes.clone();
+        let needed = self.needed_majors.clone();
+        let selected = self.selected_version.clone();
+
+        ui.add_space(8.0);
+        ui.label(egui::RichText::new("Disk use").strong());
+        let mut total = 0u64;
+        egui::ScrollArea::vertical()
+            .id_salt("disk_use")
+            .max_height(150.0)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                egui::Grid::new("disk_rows")
+                    .num_columns(2)
+                    .spacing([12.0, 4.0])
+                    .show(ui, |ui| {
+                        for version in &versions {
+                            total += version.disk_bytes;
+                            let name = if selected.as_deref() == Some(version.id.as_str()) {
+                                format!("{} (selected)", version.id)
+                            } else {
+                                version.id.clone()
+                            };
+                            ui.label(name);
+                            ui.label(human_size(version.disk_bytes));
+                            ui.end_row();
+                        }
+                        for runtime in &runtimes {
+                            total += runtime.bytes;
+                            let name = if needed.contains(&runtime.major) {
+                                format!("Java {}", runtime.major)
+                            } else {
+                                format!("Java {} (unused)", runtime.major)
+                            };
+                            ui.label(name);
+                            ui.label(human_size(runtime.bytes));
+                            ui.end_row();
+                        }
+                    });
+            });
+        ui.label(format!("Total: {}", human_size(total)));
     }
 
     fn install_tab(&mut self, ui: &mut egui::Ui) {
@@ -700,13 +762,16 @@ impl GuiApp {
 }
 
 fn human_size(bytes: u64) -> String {
-    const MIB: f64 = 1024.0 * 1024.0;
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = KIB * 1024.0;
     const GIB: f64 = MIB * 1024.0;
     let value = bytes as f64;
     if value >= GIB {
         format!("{:.2} GiB", value / GIB)
-    } else {
+    } else if value >= MIB {
         format!("{:.1} MiB", value / MIB)
+    } else {
+        format!("{:.0} KiB", value / KIB)
     }
 }
 

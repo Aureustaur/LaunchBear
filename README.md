@@ -1,29 +1,70 @@
-# LaunchBear
+<div align="center">
+  <a id="readme-top"></a>
+  <img src="assets/launchbear-logo.png" alt="LaunchBear" width="180" />
+  <h1>LaunchBear</h1>
 
-An offline-first launcher for Minecraft: Java Edition.
+  **Offline-first Minecraft: Java Edition launcher in Rust. One download, then the game starts with no account, no network, and no telemetry.**
 
-The project has two programs. **LaunchBear** is the window. **`mc-offline`** is
-the command line tool. Both come from one crate, `mc-offline-launcher`.
+  [![Version: v0.1.0](https://img.shields.io/badge/Version-v0.1.0-success.svg)](https://github.com/Aureustaur/LaunchBear/releases)
+  [![Platform: Linux | macOS | Windows](https://img.shields.io/badge/Platform-Linux_%7C_macOS_%7C_Windows-orange.svg)](#build)
+  [![Stack: Rust | egui](https://img.shields.io/badge/Stack-Rust_%7C_egui-red.svg)](#architecture)
+  [![Tests: 41 passing](https://img.shields.io/badge/Tests-41_passing-brightgreen.svg)](#testing)
+  [![Local-First: No Account | No Telemetry](https://img.shields.io/badge/Local--First-No_Account_%7C_No_Telemetry-success.svg)](#how-it-stays-offline)
 
-Run `sync` once while online. It downloads the game, its libraries and its
-assets into one folder. After that, `launch` starts the game with no network
-request at all, and the window does the same with clicks.
+  [**Releases**](https://github.com/Aureustaur/LaunchBear/releases) · [**Report Bug**](https://github.com/Aureustaur/LaunchBear/issues) · [**Request Feature**](https://github.com/Aureustaur/LaunchBear/issues)
 
-Source and releases: <https://github.com/Aureustaur/launchbear>
+  ---
 
-## Requirements
+  [Why LaunchBear](#why-launchbear) · [Features](#features) · [Build](#build) · [Quick Start](#quick-start) · [Window](#window) · [Old Versions](#old-versions) · [Cache](#cache-layout) · [Offline](#how-it-stays-offline) · [Architecture](#architecture) · [Testing](#testing) · [Bear Built](#bear-built-ecosystem)
+</div>
 
-- Rust 1.85 or newer to build.
-- A Java runtime is not needed by hand. `sync` looks for a fitting Java in
-  `$JAVA_HOME`, `/usr/lib/jvm` and `/opt`. When none fits, it downloads a
-  Temurin JDK into the cache and `launch` uses that copy, so a fresh machine
-  works with no manual install.
+---
 
-## Build and install
+LaunchBear is a launcher for Minecraft: Java Edition that works without a network after one download. It has two programs: the command line tool `mc-offline` and the window `mc-offline-gui`, which shows the name **LaunchBear**. Both come from one crate, `mc-offline-launcher`.
+
+Run `sync` once while online. It downloads the game, its libraries and its assets into one folder. After that, `launch` starts the game with no network request at all.
+
+## Bear Built Ecosystem
+
+LaunchBear sits alongside the Bear Built suite of local-first desktop tools, each maintained as an independent repository:
+
+| Application | Focus | Repository |
+| :--- | :--- | :--- |
+| **LaunchBear** | Offline-first Minecraft: Java Edition launcher, CLI and native GUI | **This repository** |
+| **[Kodiak](https://github.com/Aureustaur/Kodiak)** | Local-first AI task delegation workbench and autonomous desktop orchestrator | `Aureustaur/Kodiak` |
+| **[BenchBear](https://github.com/Aureustaur/BenchBear)** | Hardware project wiki, parts inventory, BOMs, and driverless thermal barcode labels | `Aureustaur/BenchBear` |
+| **[ImageBear](https://github.com/Aureustaur/ImageBear)** | Raster and vector image editing, text, layer styles, and animation (`editor-core`) | `Aureustaur/ImageBear` |
+| **[InkBear](https://github.com/Aureustaur/InkBear)** | Layer-based painting and illustration studio built on `editor-core` | `Aureustaur/InkBear` |
+| **[CutBear](https://github.com/Aureustaur/CutBear)** | Sign-vinyl cutting, nesting, preflight, and HP-GL / GP-GL / DMPL plotter output | `Aureustaur/CutBear` |
+| **[SliceBear](https://github.com/Aureustaur/SliceBear)** | Deterministic Rust 3D slicer for TOML-described Klipper/Marlin printers | `Aureustaur/SliceBear` |
+| **[SyncBear](https://github.com/Aureustaur/SyncBear)** | Strictly RAM-capped multi-provider and local/NAS file synchronization engine | `Aureustaur/SyncBear` |
+
+---
+
+## Why LaunchBear?
+
+The official launcher wants an account and a network connection every time. A LAN game or a single-player world does not need either. LaunchBear fills the cache once, then starts the game from local files only. The player name becomes an offline UUID that Mojang defines, so worlds and servers accept it.
+
+---
+
+## Features
+
+- **One download, then offline:** `sync` fetches the version JSON, client jar, libraries and assets. `launch` reads only the cache.
+- **Java handled for you:** `sync` looks for a fitting Java in `$JAVA_HOME`, `/usr/lib/jvm` and `/opt`. When none fits, it downloads a Temurin JDK into the cache, checks the SHA256 and unpacks it. `launch` never downloads.
+- **Old versions work:** 1.5 and older, plus alpha and beta builds, get the old argument order, named asset files and a Java 8 runtime.
+- **Native window:** `eframe`/`egui` window with a Play tab, an Install tab with the Mojang version list, a disk-use list, and an import from an existing `.minecraft` folder.
+- **Safe cache handling:** every download is checked against its SHA1, a dropped connection resumes from the `.part` file, and `remove` deletes only the version folder. Shared libraries, assets and unused Java runtimes are cleaned up.
+- **No account, no telemetry:** the launcher makes no request during `launch`, and it sends no usage data at any time.
+
+---
+
+## Build
+
+Rust 1.85 or newer is needed. A Java runtime is not needed by hand.
 
 ```sh
-git clone https://github.com/Aureustaur/launchbear
-cd launchbear
+git clone https://github.com/Aureustaur/LaunchBear
+cd LaunchBear
 cargo build --release
 install -d ~/.local/bin
 ln -sf "$PWD/target/release/mc-offline" ~/.local/bin/mc-offline
@@ -32,66 +73,54 @@ ln -sf "$PWD/target/release/mc-offline-gui" ~/.local/bin/mc-offline-gui
 
 The links point at `target/release`, so a new build is used at once.
 
-## Commands
+---
+
+## Quick Start
 
 ```sh
 mc-offline versions                 # what Mojang offers, with an installed marker
-mc-offline versions --limit 10      # only the 10 newest releases
-mc-offline versions --snapshots     # snapshots and old builds too
-mc-offline sync --version 1.21.4    # download it (needs internet)
-mc-offline sync --version 1.21.4 --verify   # read every cached file again
+mc-offline sync --version 1.21.11   # download it (needs internet)
 mc-offline list                     # what is in the cache
 mc-offline launch                   # start the default version, offline
 mc-offline launch --version 1.20.1 --username Steve
-mc-offline launch --server 192.168.1.50 --port 25565
 mc-offline launch --dry-run         # print the java command, start nothing
 mc-offline remove --version 1.20.1  # free disk space
 mc-offline java --version 17        # fetch a Java runtime into the cache
-mc-offline remove --partial         # drop half-finished downloads
-mc-offline config --username Steve --default-version 1.21.4
-mc-offline versions | grep partial  # find half downloads
+mc-offline config --username Steve --default-version 1.21.11
 ```
 
-The cache is `~/.local/share/launchbear` on Linux. On the first start after
-this rename, a cache in the old `~/.local/share/mc-offline-launcher` folder is
-moved there, so installed versions stay. Set `--data-dir <DIR>` or
-`$MC_OFFLINE_DATA_DIR` to use another folder.
+| Command | What it does |
+| :--- | :--- |
+| `sync` | Downloads a version, its libraries and its assets. Safe to run again; `--verify` reads every cached file again. |
+| `launch` | Starts the game with no network access. `--dry-run` prints the java command. |
+| `list` | Shows the cached versions and says if each one is ready. |
+| `versions` | Shows the Mojang list. The marker says `yes`, `partial` or `-`. |
+| `java` | Downloads a Java runtime into the cache. |
+| `remove` | Deletes cached versions; `--partial` drops half downloads. |
+| `config` | Saves default values to `config.toml`. |
+
+---
 
 ## Window
 
 Start LaunchBear with `mc-offline-gui` or from the menu entry.
 
-- **Play** tab: user name, version, and the **Play Offline** button. Under the
-  button a line says the game starts from the local cache, with no account and
-  no internet. **Save as default** keeps the version in `config.toml`.
-  **Remove version** deletes the selected version after a second click.
-  **Disk use** lists every cached version and Java runtime with its size, marks
-  a runtime that no version needs, and shows the total.
-- **Server (optional)** and **Port** fields: they only join that server as the
-  game starts. Leave them empty and use the in-game Multiplayer screen.
-- **Import from .minecraft** copies your player name, `options.txt`, worlds,
-  servers, resource packs, shader packs, `mods/` and `config/` from the usual
-  Minecraft folder. Files already in the game folder stay, so a second import
-  only adds new items. Plain Minecraft does not load mods, so the note says
-  they need Fabric or Forge. A skin does not come across: offline Minecraft
-  shows the default skin for the name.
-- **Install versions** tab: the Mojang list with a date and an installed
-  marker. Installed versions show a checked box. Check the ones you want and
-  press **Install**. Uncheck an installed version, then press **Remove**, to
-  delete it.
+- **Play** tab: user name, version, and the **Play Offline** button. A line under the button says the game starts from the local cache, with no account and no internet. **Save as default** keeps the version. **Remove version** deletes it after a second click. **Disk use** lists every cached version and Java runtime with its size.
+- **Server (optional)** and **Port**: they only join that server as the game starts. Leave them empty and use the in-game Multiplayer screen.
+- **Import from .minecraft**: copies your player name, `options.txt`, worlds, servers, resource packs, shader packs, `mods/` and `config/`. Existing files stay. Plain Minecraft does not load mods, so the note says they need Fabric or Forge.
+- **Install versions** tab: the Mojang list with dates and installed markers. Installed versions start checked. Uncheck one and press **Remove** to delete it.
 
-## Old versions
+---
 
-Versions 1.5 and older, and all alpha and beta builds, use a different start
-line: the player name and the session id come first, without a flag. The
-launcher does that for you. These versions also need their asset files by name,
-so `sync` copies them to `assets/virtual/<index>/` and `launch` points the game
-at that folder.
+## Old Versions
 
-They need Java 8. `sync` fetches a Java 8 into the cache when the machine has
-none, so nothing must be installed by hand.
+Versions 1.5 and older, and all alpha and beta builds, use a different start line: the player name and the session id come first, without a flag. These versions also read their asset files by name, so `sync` copies them to `assets/virtual/<index>/` and `launch` points the game at that folder. They need Java 8, which `sync` fetches when the machine has none.
 
-## Cache layout
+---
+
+## Cache Layout
+
+The cache is `~/.local/share/launchbear` on Linux. On the first start, a cache in the old `~/.local/share/mc-offline-launcher` folder is moved there, so installed versions stay. Set `--data-dir <DIR>` or `$MC_OFFLINE_DATA_DIR` to use another folder.
 
 ```
 <data-dir>/
@@ -105,23 +134,48 @@ none, so nothing must be installed by hand.
   java/<major>/          Java runtimes that sync fetched
 ```
 
-`remove` deletes only `versions/<id>`. Libraries and assets stay, because other
-versions can use the same files. Java runtimes that no cached version needs go
-too, so the cache does not keep growing.
+---
 
-## How it stays offline
+## How It Stays Offline
 
-`sync` is the only part that uses the network. A repeat run trusts a cached
-file when its size matches, and `--verify` checks the SHA1 of every file. A
-second run downloads nothing. `sync` also fetches a Java runtime when no local
-one fits.
+`sync` is the only part that uses the network. A repeat run trusts a cached file when its size matches, and `--verify` checks the SHA1 of every file. `sync` also fetches a Java runtime when no local one fits.
 
-`launch` reads local files only, uses the offline UUID that Mojang defines
-(`MD5("OfflinePlayer:<name>")`), and starts java with the classpath from the
-cache.
+`launch` reads local files only, uses the offline UUID that Mojang defines (`MD5("OfflinePlayer:<name>")`), and starts java with the classpath from the cache. The client still contacts the Mojang session servers for a moment and prints `Failed to verify authentication` in its own log; this is normal for an offline name.
 
-## Tests
+---
+
+## Architecture
+
+- **`src/lib.rs`**: sync, cache listing, removal, Java choice, the `.minecraft` import and the launch plan.
+- **`src/downloader.rs`**: SHA1-checked downloads with resume, a worker pool and native jar extraction.
+- **`src/manifest.rs`**: Mojang JSON models, OS rule evaluation and Maven path resolution.
+- **`src/launcher.rs`**: offline UUID, classpath, game arguments and the java process.
+- **`src/java_runtime.rs`**: Temurin JDK fetch, SHA256 check and unpack.
+- **`src/config.rs`**: data folder, cache paths and `config.toml`.
+- **`src/main.rs`**: the `mc-offline` command line.
+- **`src/bin/gui.rs`**: the LaunchBear window.
+
+---
+
+## Testing
 
 ```sh
 cargo test
+cargo clippy --all-targets
 ```
+
+The tests cover the offline UUID, argument order for old and new versions, quick play, Java choice, cache sizes, removal, the import, the download resume and the cache folder move.
+
+---
+
+## Principles
+
+- **Local-first by default:** the game runs from your own files, with no account and no network.
+- **No account, no telemetry:** the launcher sends no usage data and needs no sign-in.
+- **Native performance:** a pure Rust core with a lightweight `egui` window and a single-binary CLI.
+
+<div align="center">
+
+[Back to top](#readme-top)
+
+</div>

@@ -79,6 +79,8 @@ struct GuiApp {
     remote_rx: Option<Receiver<Result<Vec<RemoteVersion>, String>>>,
     show_snapshots: bool,
     checked: HashSet<String>,
+    /// Installed versions the user unchecked, to delete when they press the button.
+    uninstall: HashSet<String>,
     install_busy: bool,
     install_status: String,
     install_rx: Option<Receiver<InstallEvent>>,
@@ -101,7 +103,7 @@ fn version_label(version: &CachedVersion) -> String {
 }
 
 /// Checkbox text for one version of the Mojang list.
-fn remote_label(version: &RemoteVersion, installed: bool) -> String {
+fn remote_label(version: &RemoteVersion, installed: bool, removing: bool) -> String {
     let mut label = version.id.clone();
     if version.kind != "release" {
         label.push_str(&format!("  ({})", version.kind));
@@ -111,6 +113,9 @@ fn remote_label(version: &RemoteVersion, installed: bool) -> String {
     }
     if installed {
         label.push_str("  - installed");
+    }
+    if removing {
+        label.push_str("  - will be removed");
     }
     label
 }
@@ -143,6 +148,7 @@ impl GuiApp {
             remote_rx: None,
             show_snapshots: false,
             checked: HashSet::new(),
+            uninstall: HashSet::new(),
             install_busy: false,
             install_status: String::new(),
             install_rx: None,
@@ -426,6 +432,7 @@ impl GuiApp {
                     self.install_busy = false;
                     self.install_status = format!("Finished: {ok} installed, {failed} failed.");
                     self.checked.clear();
+                    self.uninstall.clear();
                     self.refresh_versions();
                     keep = false;
                     break;
@@ -671,6 +678,48 @@ impl GuiApp {
         ui.label(format!("Total: {}", human_size(total)));
     }
 
+    /// Delete the installed versions whose check the user removed.
+    fn uninstall_selected(&mut self) {
+        if self.install_busy || self.uninstall.is_empty() {
+            return;
+        }
+        let mut ids: Vec<String> = self.uninstall.drain().collect();
+        ids.sort();
+        let mut removed = 0usize;
+        let mut freed = 0u64;
+        let mut failed: Vec<String> = Vec::new();
+        for id in &ids {
+            match remove_version(&self.paths, id) {
+                Ok(report) => {
+                    removed += 1;
+                    freed += report.freed_bytes;
+                    if self.config.default_version.as_deref() == Some(id.as_str()) {
+                        self.config.default_version = None;
+                        let _ = self.paths.save_config(&self.config);
+                    }
+                }
+                Err(err) => failed.push(format!("{id}: {err}")),
+            }
+        }
+
+        let mut note = format!("Removed {removed} version(s), {} freed.", human_size(freed));
+        if let Ok(list) = remove_unused_java(&self.paths) {
+            for java in list {
+                note.push_str(&format!(
+                    " Java {} runtime freed ({}).",
+                    java.major,
+                    human_size(java.freed_bytes)
+                ));
+            }
+        }
+        if !failed.is_empty() {
+            note.push_str(&format!(" {} failed: {}", failed.len(), failed.join(", ")));
+        }
+        self.install_status = note;
+        self.checked.clear();
+        self.refresh_versions();
+    }
+
     fn install_tab(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             if ui
@@ -712,10 +761,25 @@ impl GuiApp {
                     .iter()
                     .filter(|version| show_snapshots || version.kind == "release")
                 {
-                    let mut checked = self.checked.contains(&version.id);
-                    let label = remote_label(version, installed.contains(&version.id));
+                    let is_installed = installed.contains(&version.id);
+                    let is_removing = self.uninstall.contains(&version.id);
+                    // Installed versions start checked. Removing that check
+                    // marks the version for deletion.
+                    let mut checked = if is_installed {
+                        !is_removing
+                    } else {
+                        self.checked.contains(&version.id)
+                    };
+                    let label = remote_label(version, is_installed, is_removing);
                     if ui.checkbox(&mut checked, label).changed() {
-                        if checked {
+                        if is_installed {
+                            if checked {
+                                self.uninstall.remove(&version.id);
+                            } else {
+                                self.uninstall.insert(version.id.clone());
+                                self.checked.remove(&version.id);
+                            }
+                        } else if checked {
                             self.checked.insert(version.id.clone());
                         } else {
                             self.checked.remove(&version.id);
@@ -726,26 +790,46 @@ impl GuiApp {
 
         ui.add_space(6.0);
         ui.horizontal(|ui| {
-            let count = self.checked.len();
-            let text = match count {
+            let install_count = self.checked.len();
+            let remove_count = self.uninstall.len();
+            let install_text = match install_count {
                 0 => "Install selected".to_string(),
                 1 => "Install 1 version".to_string(),
-                _ => format!("Install {count} versions"),
+                count => format!("Install {count} versions"),
             };
             if ui
                 .add_enabled(
-                    count > 0 && !self.install_busy,
-                    egui::Button::new(text).min_size(egui::vec2(170.0, 30.0)),
+                    install_count > 0 && !self.install_busy,
+                    egui::Button::new(install_text).min_size(egui::vec2(150.0, 30.0)),
                 )
                 .clicked()
             {
                 self.start_install();
             }
+            let remove_text = match remove_count {
+                0 => "Remove selected".to_string(),
+                1 => "Remove 1 version".to_string(),
+                count => format!("Remove {count} versions"),
+            };
             if ui
-                .add_enabled(count > 0 && !self.install_busy, egui::Button::new("Clear"))
+                .add_enabled(
+                    remove_count > 0 && !self.install_busy && self.game.is_none(),
+                    egui::Button::new(remove_text).min_size(egui::vec2(150.0, 30.0)),
+                )
+                .on_hover_text("Delete the unchecked installed versions from the cache")
+                .clicked()
+            {
+                self.uninstall_selected();
+            }
+            if ui
+                .add_enabled(
+                    (install_count > 0 || remove_count > 0) && !self.install_busy,
+                    egui::Button::new("Clear"),
+                )
                 .clicked()
             {
                 self.checked.clear();
+                self.uninstall.clear();
             }
         });
 

@@ -35,8 +35,10 @@ modern version, an old version, and a real server.
 - **Play tab**: user name, version, server address and port, **Play Offline**,
   **Save as default** and **Remove version** (two clicks). A **Disk use** list
   shows the size of each cached version and Java runtime, with the total.
-- **Install versions tab**: the Mojang list with dates and installed markers,
-  and a background download for the checked versions.
+- **Install versions tab**: the Mojang list with dates and installed markers.
+  Installed versions start checked; removing the check marks them for removal
+  and the **Remove** button deletes them. The checked new versions download
+  in the background.
 
 ### What was checked
 
@@ -57,6 +59,11 @@ modern version, an old version, and a real server.
 - `remove --version 1.20.1` deleted the folder and cleared `default_version`.
   A path such as `../config.toml` is refused. `remove --partial` deleted a
   half download.
+- In the Install list, `26.4` showed a checked box with `- installed`.
+  Unchecking it changed the line to `- will be removed` and made
+  **Remove 1 version** active; the press reported
+  `Removed 1 version(s), 2.4 MiB freed. Java 21 runtime freed (2.9 MiB).` and
+  the folders were gone. Checking the box again cancelled the removal.
 - The window's Disk use list showed `1.20.1 (selected) 2.4 MiB`,
   `1.5.2 586 KiB`, `Java 17 3.8 MiB` and `Java 21 (unused) 1.4 MiB` with a
   total, then followed the cache when a runtime folder was added.

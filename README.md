@@ -57,7 +57,9 @@ Start it with `mc-offline-gui` or from the menu entry.
   click. **Disk use** lists every cached version and Java runtime with its
   size, marks a runtime that no version needs, and shows the total.
 - **Install versions** tab: the Mojang list with a date and an installed
-  marker. Check the versions you want and press **Install**.
+  marker. Installed versions show a checked box. Check the ones you want and
+  press **Install**. Uncheck an installed version, then press **Remove**, to
+  delete it.
 
 ## Old versions
 

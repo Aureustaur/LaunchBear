@@ -73,6 +73,20 @@ The release page holds one file for each system. A tag such as `v1.0.0` makes Gi
 
 Each Linux package puts `mc-offline` and `mc-offline-gui` in `/usr/bin`, a menu entry named **LaunchBear**, the icon and the licence. The Windows zip holds the two `.exe` files, the licence and this README. Windows may warn that the program is unsigned; press **More info**, then **Run anyway**.
 
+**Arch, CachyOS and Manjaro.** Download `launchbear-1.0.0-1-x86_64.pkg.tar.zst` first. Then check the name and the folder:
+
+```sh
+ls -l ~/Downloads/*launchbear*
+```
+
+Run `pacman -U` on the full path that this line prints:
+
+```sh
+sudo pacman -U ~/Downloads/launchbear-1.0.0-1-x86_64.pkg.tar.zst
+```
+
+Do not put `--` after `-U`. pacman answers `invalid option -- '-'`. A wrong folder or a wrong name gives `could not find or read package`.
+
 `SHA256SUMS` on the release page holds the checksum of every file:
 
 ```sh

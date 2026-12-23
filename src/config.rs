@@ -27,6 +27,8 @@ pub struct LauncherConfig {
     /// Ask GitHub for a newer launcher when the window opens. Off by default,
     /// because the launcher works without a network.
     pub check_updates: bool,
+    /// Set `tutorialStep:none` in `game/options.txt` before starting Minecraft.
+    pub disable_tutorial: bool,
 }
 
 impl Default for LauncherConfig {
@@ -39,6 +41,7 @@ impl Default for LauncherConfig {
             server_port: 25565,
             ram_mb: 2048,
             check_updates: false,
+            disable_tutorial: false,
         }
     }
 }
@@ -143,6 +146,21 @@ impl LauncherPaths {
     /// `assets/virtual/legacy/icons/icon_16x16.png`.
     pub fn assets_virtual_dir(&self, asset_index_id: &str) -> PathBuf {
         self.assets_dir().join("virtual").join(asset_index_id)
+    }
+
+    /// Root folder holding managed local servers (`<data-dir>/servers/`).
+    pub fn servers_dir(&self) -> PathBuf {
+        self.data_dir.join("servers")
+    }
+
+    /// Directory for one named local server (`<data-dir>/servers/<name>/`).
+    pub fn server_dir(&self, name: &str) -> PathBuf {
+        self.servers_dir().join(name)
+    }
+
+    /// Saved metadata for one named local server (`<data-dir>/servers/<name>/server.toml`).
+    pub fn server_config_path(&self, name: &str) -> PathBuf {
+        self.server_dir(name).join("server.toml")
     }
 
     /// Path of an asset object: `objects/<first 2 hex>/<sha1>`.
@@ -289,6 +307,32 @@ mod tests {
             old.join("old.txt").is_file(),
             "the old folder stays untouched"
         );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn old_config_without_disable_tutorial_defaults_to_false() {
+        let base = temp_base("cfg-default");
+        let paths = LauncherPaths::new(&base);
+        fs::write(paths.config_path(), b"username = \"Bear\"\n").unwrap();
+
+        let config = paths.load_config().unwrap();
+        assert!(!config.disable_tutorial);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn disable_tutorial_round_trips_through_config() {
+        let base = temp_base("cfg-roundtrip");
+        let paths = LauncherPaths::new(&base);
+        let config = LauncherConfig {
+            disable_tutorial: true,
+            ..Default::default()
+        };
+        paths.save_config(&config).unwrap();
+
+        let loaded = paths.load_config().unwrap();
+        assert!(loaded.disable_tutorial);
         let _ = fs::remove_dir_all(&base);
     }
 }

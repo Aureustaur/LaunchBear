@@ -187,6 +187,8 @@ pub struct JavaVersion {
 #[derive(Debug, Clone, Deserialize)]
 pub struct VersionDownloads {
     pub client: Artifact,
+    #[serde(default)]
+    pub server: Option<Artifact>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

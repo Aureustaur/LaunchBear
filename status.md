@@ -203,6 +203,14 @@ Fixes startup, packaging, and Minecraft launch issues found after 1.0.0:
 - GUI captures Minecraft stdout/stderr to `<data-dir>/last-launch.log` and shows the tail on non-zero exit; CLI `launch` reuses the already-built `LaunchPlan`.
 - 49 unit tests pass.
 
+### Release v1.1.0
+
+- **Disable tutorial mode**: checkbox in **Settings → Game settings** (saved in `config.toml`, plus CLI `launch --disable-tutorial` and `config --disable-tutorial <BOOL>`). Atomically writes `tutorialStep:none` into `game/options.txt` before starting Minecraft.
+- **Auto join box**: framed **Auto join (optional)** box around **Server** and **Port** on the **Play** tab, with a hover tooltip on **Port**.
+- **Local server setup & launch (Paper + Vanilla)**: new `src/server.rs` module, GUI **Server** tab (PaperMC Fill v3 API with SHA256 verification, Vanilla server jar via Mojang manifest, Java auto-detection including Java 25 for MC 26.1+, EULA and `server.properties` sync, Start/Stop/Force Kill, live console with command input, and one-click **Auto-join in Play tab**), and CLI `mc-offline server` subcommands (`setup`, `start`, `versions`, `status`).
+- `needed_java_majors` includes configured local servers so `remove_unused_java` keeps their Java runtime.
+- 67 unit tests (65 passing in the offline sandbox; 2 pre-existing loopback HTTP tests need network access).
+
 ### Git
 
 `main` is public at <https://github.com/Aureustaur/launchbear>. The review

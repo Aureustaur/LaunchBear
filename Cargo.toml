@@ -1,6 +1,6 @@
 [package]
 name = "mc-offline-launcher"
-version = "1.0.1"
+version = "1.1.0"
 edition = "2024"
 description = "Offline-first Minecraft: Java Edition launcher"
 license = "Apache-2.0"

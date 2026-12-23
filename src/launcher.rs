@@ -35,6 +35,7 @@ pub struct LaunchOptions {
     pub ram_mb: u32,
     pub server: Option<(String, u16)>,
     pub game_dir: PathBuf,
+    pub disable_tutorial: bool,
 }
 
 /// Everything needed to start the game. No network access is required.
@@ -48,6 +49,7 @@ pub struct LaunchPlan {
     pub natives_dir: PathBuf,
     pub game_dir: PathBuf,
     pub expected_java_major: Option<u32>,
+    pub disable_tutorial: bool,
 }
 
 impl LaunchPlan {
@@ -65,9 +67,17 @@ impl LaunchPlan {
         command
     }
 
+    fn prepare_game_dir(&self) -> Result<()> {
+        fs::create_dir_all(&self.game_dir)?;
+        if self.disable_tutorial {
+            disable_tutorial_in_options(&self.game_dir)?;
+        }
+        Ok(())
+    }
+
     /// Start the game and wait for it to exit. Returns the exit code.
     pub fn run(&self) -> Result<i32> {
-        fs::create_dir_all(&self.game_dir)?;
+        self.prepare_game_dir()?;
         let status = self
             .command()
             .stdin(Stdio::inherit())
@@ -81,7 +91,7 @@ impl LaunchPlan {
     /// Start the game, tee stdout and stderr into `log_path`, and return the
     /// exit code together with the last lines of output for GUI error display.
     pub fn run_logged(&self, log_path: &Path) -> Result<LaunchOutcome> {
-        fs::create_dir_all(&self.game_dir)?;
+        self.prepare_game_dir()?;
         if let Some(parent) = log_path.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -186,6 +196,52 @@ impl LaunchPlan {
         }
         text
     }
+}
+
+/// Ensure `<game_dir>/options.txt` contains `tutorialStep:none`, creating the
+/// file if missing and preserving other options and line endings.
+pub fn disable_tutorial_in_options(game_dir: &Path) -> Result<()> {
+    fs::create_dir_all(game_dir)?;
+    let options_path = game_dir.join("options.txt");
+    let temp_path = game_dir.join("options.txt.tmp");
+
+    if !options_path.exists() {
+        fs::write(&temp_path, "tutorialStep:none\n")?;
+        fs::rename(&temp_path, &options_path)?;
+        return Ok(());
+    }
+
+    let contents = fs::read_to_string(&options_path)?;
+    let newline = if contents.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+
+    let mut lines: Vec<&str> = Vec::new();
+    let mut found = false;
+    for line in contents.lines() {
+        if line.starts_with("tutorialStep:") {
+            if !found {
+                lines.push("tutorialStep:none");
+                found = true;
+            }
+        } else {
+            lines.push(line);
+        }
+    }
+    if !found {
+        lines.push("tutorialStep:none");
+    }
+
+    let mut updated = lines.join(newline);
+    updated.push_str(newline);
+
+    if updated != contents {
+        fs::write(&temp_path, updated)?;
+        fs::rename(&temp_path, &options_path)?;
+    }
+    Ok(())
 }
 
 /// Mojang-compatible offline UUID: MD5 of `OfflinePlayer:<username>` with
@@ -408,6 +464,7 @@ pub fn build_plan(
                 .map(|j| j.major_version)
                 .unwrap_or(LEGACY_JAVA_MAJOR),
         ),
+        disable_tutorial: options.disable_tutorial,
     })
 }
 
@@ -676,6 +733,7 @@ mod tests {
             ram_mb: 2048,
             server: None,
             game_dir: PathBuf::from("/tmp/mc-offline-game"),
+            disable_tutorial: false,
         }
     }
 
@@ -978,6 +1036,7 @@ mod tests {
             natives_dir: dir.join("natives"),
             game_dir: dir.join("game"),
             expected_java_major: Some(21),
+            disable_tutorial: false,
         };
         let log_path = dir.join("last-launch.log");
         let outcome = plan.run_logged(&log_path).unwrap();
@@ -987,6 +1046,109 @@ mod tests {
         let saved = fs::read_to_string(&log_path).unwrap();
         assert!(saved.contains("hello out"));
         assert!(saved.contains("[stderr] boom err"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn disable_tutorial_creates_options_file_when_missing() {
+        let dir = temp_dir("tutorial-missing");
+        let game_dir = dir.join("game");
+
+        disable_tutorial_in_options(&game_dir).unwrap();
+        let saved = fs::read_to_string(game_dir.join("options.txt")).unwrap();
+        assert_eq!(saved, "tutorialStep:none\n");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn disable_tutorial_replaces_existing_step_and_preserves_other_options() {
+        let dir = temp_dir("tutorial-replace");
+        let game_dir = dir.join("game");
+        fs::create_dir_all(&game_dir).unwrap();
+        fs::write(
+            game_dir.join("options.txt"),
+            "fov:0.0\ntutorialStep:movement\ntutorialStep:find_tree\nlang:en_us\n",
+        )
+        .unwrap();
+
+        disable_tutorial_in_options(&game_dir).unwrap();
+        let saved = fs::read_to_string(game_dir.join("options.txt")).unwrap();
+        assert_eq!(saved, "fov:0.0\ntutorialStep:none\nlang:en_us\n");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn disable_tutorial_appends_when_key_is_absent() {
+        let dir = temp_dir("tutorial-append");
+        let game_dir = dir.join("game");
+        fs::create_dir_all(&game_dir).unwrap();
+        fs::write(game_dir.join("options.txt"), "fov:0.0\nlang:en_us\n").unwrap();
+
+        disable_tutorial_in_options(&game_dir).unwrap();
+        let saved = fs::read_to_string(game_dir.join("options.txt")).unwrap();
+        assert_eq!(saved, "fov:0.0\nlang:en_us\ntutorialStep:none\n");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn disable_tutorial_preserves_crlf_line_endings() {
+        let dir = temp_dir("tutorial-crlf");
+        let game_dir = dir.join("game");
+        fs::create_dir_all(&game_dir).unwrap();
+        fs::write(
+            game_dir.join("options.txt"),
+            "fov:0.0\r\ntutorialStep:movement\r\nlang:en_us\r\n",
+        )
+        .unwrap();
+
+        disable_tutorial_in_options(&game_dir).unwrap();
+        let saved = fs::read_to_string(game_dir.join("options.txt")).unwrap();
+        assert_eq!(saved, "fov:0.0\r\ntutorialStep:none\r\nlang:en_us\r\n");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_logged_applies_disable_tutorial_only_when_enabled() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_dir("run-logged-tutorial");
+        let script = dir.join("fake-java");
+        fs::write(&script, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let game_off = dir.join("game-off");
+        let plan_off = LaunchPlan {
+            java: script.display().to_string(),
+            jvm_args: Vec::new(),
+            main_class: "Main".to_string(),
+            game_args: Vec::new(),
+            classpath: Vec::new(),
+            natives_dir: dir.join("natives-off"),
+            game_dir: game_off.clone(),
+            expected_java_major: Some(21),
+            disable_tutorial: false,
+        };
+        plan_off.run_logged(&dir.join("off.log")).unwrap();
+        assert!(!game_off.join("options.txt").exists());
+
+        let game_on = dir.join("game-on");
+        let plan_on = LaunchPlan {
+            java: script.display().to_string(),
+            jvm_args: Vec::new(),
+            main_class: "Main".to_string(),
+            game_args: Vec::new(),
+            classpath: Vec::new(),
+            natives_dir: dir.join("natives-on"),
+            game_dir: game_on.clone(),
+            expected_java_major: Some(21),
+            disable_tutorial: true,
+        };
+        plan_on.run_logged(&dir.join("on.log")).unwrap();
+        assert_eq!(
+            fs::read_to_string(game_on.join("options.txt")).unwrap(),
+            "tutorialStep:none\n"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

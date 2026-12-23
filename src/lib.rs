@@ -9,6 +9,7 @@ pub mod error;
 pub mod java_runtime;
 pub mod launcher;
 pub mod manifest;
+pub mod server;
 pub mod update;
 
 use std::collections::HashSet;
@@ -19,6 +20,11 @@ pub use config::{LauncherConfig, LauncherPaths};
 pub use error::{LauncherError, Result};
 pub use launcher::{JavaChoice, LEGACY_JAVA_MAJOR, LaunchOptions, LaunchOutcome, LaunchPlan};
 pub use manifest::Platform;
+pub use server::{
+    DEFAULT_SERVER_NAME, LocalServerConfig, RunningServer, ServerKind, ServerPlan,
+    ServerSetupReport, ServerSetupRequest, build_server_plan, fetch_paper_versions, list_servers,
+    load_server_config, save_server_config, setup_server, sync_server_properties, write_eula,
+};
 pub use update::{UpdateCheck, check_latest};
 
 use downloader::{BatchReport, DownloadTask, Downloader};
@@ -630,11 +636,17 @@ pub struct RemovedJava {
     pub freed_bytes: u64,
 }
 
-/// The Java majors that cached versions still need.
+/// The Java majors that cached versions or configured local servers still need.
 pub fn needed_java_majors(paths: &LauncherPaths) -> Result<HashSet<u32>> {
     let mut majors = HashSet::new();
     for version in list_cached(paths)? {
         majors.insert(version.java_major.unwrap_or(LEGACY_JAVA_MAJOR));
+    }
+    for srv in list_servers(paths)? {
+        let major = srv
+            .java_major
+            .unwrap_or_else(|| server::required_java_for_version(paths, &srv.version));
+        majors.insert(major);
     }
     Ok(majors)
 }
@@ -824,6 +836,7 @@ pub struct LaunchRequest {
     pub ram_mb: u32,
     pub server: Option<(String, u16)>,
     pub game_dir: PathBuf,
+    pub disable_tutorial: bool,
 }
 
 /// Build the java command from cached files only.
@@ -843,6 +856,7 @@ pub fn build_launch_plan(paths: &LauncherPaths, request: &LaunchRequest) -> Resu
         ram_mb: request.ram_mb,
         server: request.server.clone(),
         game_dir: request.game_dir.clone(),
+        disable_tutorial: request.disable_tutorial,
     };
     launcher::build_plan(&details, &platform, paths, &options)
 }
@@ -1097,6 +1111,34 @@ mod tests {
 
         assert!(remove_unused_java(&paths).unwrap().is_empty());
         assert!(paths.java_runtime_dir(8).is_dir());
+        let _ = fs::remove_dir_all(paths.data_dir());
+    }
+
+    #[test]
+    fn remove_unused_java_keeps_runtime_needed_by_local_server() {
+        let paths = temp_paths("java-server");
+        paths.ensure().unwrap();
+        let cfg = LocalServerConfig {
+            name: "local".to_string(),
+            kind: ServerKind::Paper,
+            version: "1.21.4".to_string(),
+            jar_file: "paper.jar".to_string(),
+            java_major: Some(21),
+            ..Default::default()
+        };
+        save_server_config(&paths, &cfg).unwrap();
+
+        fs::create_dir_all(paths.java_runtime_bin(17).parent().unwrap()).unwrap();
+        fs::write(paths.java_runtime_bin(17), b"#").unwrap();
+        fs::create_dir_all(paths.java_runtime_bin(21).parent().unwrap()).unwrap();
+        fs::write(paths.java_runtime_bin(21), b"#").unwrap();
+
+        let removed = remove_unused_java(&paths).unwrap();
+        assert_eq!(
+            removed.iter().map(|item| item.major).collect::<Vec<_>>(),
+            vec![17]
+        );
+        assert!(paths.java_runtime_bin(21).is_file());
         let _ = fs::remove_dir_all(paths.data_dir());
     }
 

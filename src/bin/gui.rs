@@ -1,9 +1,10 @@
 //! Desktop window for LaunchBear.
 //!
-//! Three tabs: **Play** starts a version from the local cache, **Install**
-//! fetches the Mojang version list and downloads the versions you pick, and
-//! **Settings** holds launcher settings. The Install tab always uses the
-//! network; the update check does only when the user turns it on.
+//! Four tabs: **Play** starts a version from the local cache, **Server** sets
+//! up and runs a local Paper or Vanilla server, **Install** fetches the Mojang
+//! version list and downloads the versions you pick, and **Settings** holds
+//! launcher settings. The Install tab and server setup use the network; Play
+//! and starting a configured local server stay offline.
 
 use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
@@ -14,12 +15,16 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 use mc_offline_launcher::config::{LauncherConfig, LauncherPaths};
+use mc_offline_launcher::server::{DEFAULT_SERVER_MOTD, eula_is_accepted};
 use mc_offline_launcher::update::UpdateCheck;
 use mc_offline_launcher::{
-    CachedVersion, ImportReport, JavaRuntime, LEGACY_JAVA_MAJOR, LaunchOutcome, LaunchRequest,
-    RemoteVersion, build_launch_plan, check_latest, choose_java, find_minecraft_dir,
-    import_minecraft_data, list_cached, list_java_runtimes, remote_version_list,
-    remove_unused_java, remove_version, sync_with_progress, update::current_version,
+    CachedVersion, DEFAULT_SERVER_NAME, ImportReport, JavaRuntime, LEGACY_JAVA_MAJOR,
+    LaunchOutcome, LaunchRequest, LocalServerConfig, RemoteVersion, RunningServer, ServerKind,
+    ServerSetupReport, ServerSetupRequest, build_launch_plan, build_server_plan, check_latest,
+    choose_java, fetch_paper_versions, find_minecraft_dir, import_minecraft_data, list_cached,
+    list_java_runtimes, load_server_config, remote_version_list, remove_unused_java,
+    remove_version, save_server_config, setup_server, sync_server_properties, sync_with_progress,
+    update::current_version, write_eula,
 };
 
 /// The logo is compiled into the binary, so the window needs no extra file.
@@ -51,8 +56,15 @@ enum Status {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tab {
     Play,
+    Server,
     Install,
     Settings,
+}
+
+/// Messages from the local server setup thread.
+enum ServerSetupEvent {
+    Progress(String),
+    Done(Result<ServerSetupReport, String>),
 }
 
 /// Messages from the install thread.
@@ -106,6 +118,26 @@ struct GuiApp {
     update_result: Option<Result<Option<UpdateCheck>, String>>,
     /// A newer release, when the last check found one.
     update_news: Option<UpdateCheck>,
+    /// Saved local server configuration (`servers/local/server.toml`).
+    srv_config: Option<LocalServerConfig>,
+    srv_kind: ServerKind,
+    srv_version_text: String,
+    srv_port_text: String,
+    srv_ram_text: String,
+    srv_motd_text: String,
+    srv_offline_mode: bool,
+    srv_eula_accepted: bool,
+    srv_status: String,
+    srv_error: Option<String>,
+    srv_setup_busy: bool,
+    srv_setup_rx: Option<Receiver<ServerSetupEvent>>,
+    paper_versions: Vec<String>,
+    paper_loading: bool,
+    paper_error: Option<String>,
+    paper_rx: Option<Receiver<Result<Vec<String>, String>>>,
+    running_server: Option<RunningServer>,
+    srv_last_logs: Vec<String>,
+    srv_cmd_text: String,
 }
 
 /// Dropdown text for one cached version.
@@ -147,6 +179,41 @@ impl GuiApp {
             egui::TextureOptions::LINEAR,
         );
         let config = paths.load_config().unwrap_or_default();
+        let srv_config = load_server_config(&paths, DEFAULT_SERVER_NAME)
+            .ok()
+            .flatten();
+        let (
+            srv_kind,
+            srv_version_text,
+            srv_port_text,
+            srv_ram_text,
+            srv_motd_text,
+            srv_offline_mode,
+            srv_eula_accepted,
+        ) = match &srv_config {
+            Some(srv) => {
+                let eula = srv.eula_accepted
+                    || eula_is_accepted(&paths.server_dir(DEFAULT_SERVER_NAME));
+                (
+                    srv.kind,
+                    srv.version.clone(),
+                    srv.port.to_string(),
+                    srv.ram_mb.to_string(),
+                    srv.motd.clone(),
+                    srv.offline_mode,
+                    eula,
+                )
+            }
+            None => (
+                ServerKind::Paper,
+                config.default_version.clone().unwrap_or_default(),
+                "25565".to_string(),
+                "2048".to_string(),
+                DEFAULT_SERVER_MOTD.to_string(),
+                true,
+                false,
+            ),
+        };
         let mut app = Self {
             logo,
             tab: Tab::Play,
@@ -180,6 +247,25 @@ impl GuiApp {
             update_rx: None,
             update_result: None,
             update_news: None,
+            srv_config,
+            srv_kind,
+            srv_version_text,
+            srv_port_text,
+            srv_ram_text,
+            srv_motd_text,
+            srv_offline_mode,
+            srv_eula_accepted,
+            srv_status: String::new(),
+            srv_error: None,
+            srv_setup_busy: false,
+            srv_setup_rx: None,
+            paper_versions: Vec::new(),
+            paper_loading: false,
+            paper_error: None,
+            paper_rx: None,
+            running_server: None,
+            srv_last_logs: Vec::new(),
+            srv_cmd_text: String::new(),
         };
         app.refresh_versions();
         app.load_remote();
@@ -273,6 +359,7 @@ impl GuiApp {
             ram_mb: self.config.ram_mb,
             server,
             game_dir: self.paths.data_dir().join("game"),
+            disable_tutorial: self.config.disable_tutorial,
         };
 
         let mut plan = match build_launch_plan(&self.paths, &request) {
@@ -649,19 +736,40 @@ impl GuiApp {
                     }
                 });
                 ui.end_row();
-
-                ui.label("Server (optional)");
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.server_text)
-                        .hint_text("auto-join on start; empty = normal start")
-                        .desired_width(f32::INFINITY),
-                );
-                ui.end_row();
-
-                ui.label("Port");
-                ui.add(egui::TextEdit::singleline(&mut self.port_text).desired_width(80.0));
-                ui.end_row();
             });
+
+        ui.add_space(6.0);
+        ui.group(|ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Auto join").strong());
+                ui.label(egui::RichText::new("(optional)").small().weak());
+            });
+            ui.add_space(4.0);
+            egui::Grid::new("auto_join")
+                .num_columns(2)
+                .spacing([10.0, 6.0])
+                .show(ui, |ui| {
+                    ui.label("Server");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.server_text)
+                            .hint_text("leave empty for normal start")
+                            .desired_width(f32::INFINITY),
+                    );
+                    ui.end_row();
+
+                    ui.label("Port").on_hover_text(
+                        "Port for the optional auto-join server above (default 25565). Ignored \
+                         when Server is empty.",
+                    );
+                    ui.add(egui::TextEdit::singleline(&mut self.port_text).desired_width(80.0))
+                        .on_hover_text(
+                            "Port for the optional auto-join server above (default 25565). \
+                             Ignored when Server is empty.",
+                        );
+                    ui.end_row();
+                });
+        });
 
         ui.add_space(6.0);
         let selected = self.selected_version.clone();
@@ -1044,6 +1152,582 @@ impl GuiApp {
         }
     }
 
+    fn load_paper_versions(&mut self) {
+        if self.paper_loading {
+            return;
+        }
+        self.paper_loading = true;
+        self.paper_error = None;
+        let (sender, receiver) = channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(fetch_paper_versions().map_err(|err| err.to_string()));
+        });
+        self.paper_rx = Some(receiver);
+    }
+
+    fn poll_paper_versions(&mut self) {
+        let Some(receiver) = self.paper_rx.take() else {
+            return;
+        };
+        let mut keep = true;
+        match receiver.try_recv() {
+            Ok(Ok(versions)) => {
+                self.paper_versions = versions;
+                self.paper_loading = false;
+                keep = false;
+            }
+            Ok(Err(message)) => {
+                self.paper_error = Some(message);
+                self.paper_loading = false;
+                keep = false;
+            }
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => {
+                self.paper_error = Some("Paper version fetch stopped.".to_string());
+                self.paper_loading = false;
+                keep = false;
+            }
+        }
+        if keep {
+            self.paper_rx = Some(receiver);
+        }
+    }
+
+    fn parse_srv_port_ram(&self) -> Result<(u16, u32), String> {
+        let port = self
+            .srv_port_text
+            .trim()
+            .parse::<u16>()
+            .map_err(|_| "Server port must be a number (1–65535).".to_string())?;
+        if port == 0 {
+            return Err("Server port must be between 1 and 65535.".to_string());
+        }
+        let ram_mb = self
+            .srv_ram_text
+            .trim()
+            .parse::<u32>()
+            .map_err(|_| "Server RAM must be a number in MiB.".to_string())?;
+        Ok((port, ram_mb.max(512)))
+    }
+
+    fn start_server_setup(&mut self) {
+        if self.srv_setup_busy || self.running_server.is_some() {
+            return;
+        }
+        let version = self.srv_version_text.trim().to_string();
+        if version.is_empty() {
+            self.srv_error = Some("Enter or pick a Minecraft version first.".to_string());
+            return;
+        }
+        let (port, ram_mb) = match self.parse_srv_port_ram() {
+            Ok(values) => values,
+            Err(message) => {
+                self.srv_error = Some(message);
+                return;
+            }
+        };
+        let request = ServerSetupRequest {
+            name: DEFAULT_SERVER_NAME.to_string(),
+            kind: self.srv_kind,
+            version,
+            port,
+            ram_mb,
+            offline_mode: self.srv_offline_mode,
+            motd: self.srv_motd_text.clone(),
+            accept_eula: self.srv_eula_accepted,
+            configured_java: self.config.java_path.clone(),
+        };
+        let paths = self.paths.clone();
+        let (sender, receiver) = channel();
+        self.srv_setup_busy = true;
+        self.srv_error = None;
+        self.srv_status = "Starting server setup ...".to_string();
+        std::thread::spawn(move || {
+            let progress = |msg: &str| {
+                let _ = sender.send(ServerSetupEvent::Progress(msg.to_string()));
+            };
+            let result = setup_server(&paths, &request, &progress).map_err(|err| err.to_string());
+            let _ = sender.send(ServerSetupEvent::Done(result));
+        });
+        self.srv_setup_rx = Some(receiver);
+    }
+
+    fn poll_server_setup(&mut self) {
+        let Some(receiver) = self.srv_setup_rx.take() else {
+            return;
+        };
+        let mut keep = true;
+        loop {
+            match receiver.try_recv() {
+                Ok(ServerSetupEvent::Progress(message)) => {
+                    self.srv_status = message;
+                }
+                Ok(ServerSetupEvent::Done(Ok(report))) => {
+                    let word = if report.downloaded {
+                        "Ready"
+                    } else {
+                        "Already cached"
+                    };
+                    let mut status = match report.config.build {
+                        Some(build) => format!(
+                            "{word}: {} {} (build {build}).",
+                            report.config.kind, report.config.version
+                        ),
+                        None => format!(
+                            "{word}: {} {}.",
+                            report.config.kind, report.config.version
+                        ),
+                    };
+                    if let Some(warning) = report.java_warning {
+                        status.push_str(&format!(" {warning}"));
+                    }
+                    self.srv_config = Some(report.config);
+                    self.srv_status = status;
+                    self.srv_error = None;
+                    self.srv_setup_busy = false;
+                    self.refresh_versions();
+                    keep = false;
+                    break;
+                }
+                Ok(ServerSetupEvent::Done(Err(message))) => {
+                    self.srv_error = Some(message);
+                    self.srv_status.clear();
+                    self.srv_setup_busy = false;
+                    keep = false;
+                    break;
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    self.srv_error = Some("Server setup stopped unexpectedly.".to_string());
+                    self.srv_setup_busy = false;
+                    keep = false;
+                    break;
+                }
+            }
+        }
+        if keep {
+            self.srv_setup_rx = Some(receiver);
+        }
+    }
+
+    fn save_server_settings(&mut self) -> Result<(), String> {
+        let Some(mut cfg) = self.srv_config.clone() else {
+            return Err("Set up the server first before saving settings.".to_string());
+        };
+        let (port, ram_mb) = self.parse_srv_port_ram()?;
+        cfg.port = port;
+        cfg.ram_mb = ram_mb;
+        cfg.offline_mode = self.srv_offline_mode;
+        cfg.motd = if self.srv_motd_text.trim().is_empty() {
+            DEFAULT_SERVER_MOTD.to_string()
+        } else {
+            self.srv_motd_text.trim().to_string()
+        };
+        cfg.eula_accepted = self.srv_eula_accepted;
+        let dir = self.paths.server_dir(&cfg.name);
+        write_eula(&dir, cfg.eula_accepted).map_err(|err| err.to_string())?;
+        sync_server_properties(&dir, cfg.port, cfg.offline_mode, &cfg.motd)
+            .map_err(|err| err.to_string())?;
+        save_server_config(&self.paths, &cfg).map_err(|err| err.to_string())?;
+        self.srv_config = Some(cfg);
+        self.srv_error = None;
+        Ok(())
+    }
+
+    fn start_local_server(&mut self) {
+        if self.running_server.is_some() || self.srv_setup_busy {
+            return;
+        }
+        if let Err(err) = self.save_server_settings() {
+            self.srv_error = Some(err);
+            return;
+        }
+        let plan = match build_server_plan(
+            &self.paths,
+            DEFAULT_SERVER_NAME,
+            &self.config.java_path,
+            None,
+            None,
+        ) {
+            Ok(plan) => plan,
+            Err(err) => {
+                self.srv_error = Some(err.to_string());
+                return;
+            }
+        };
+        match RunningServer::spawn(&plan) {
+            Ok(running) => {
+                self.srv_last_logs.clear();
+                self.srv_error = None;
+                self.srv_status = format!(
+                    "Running {} {} on port {}.",
+                    running.kind(),
+                    running.version(),
+                    running.port()
+                );
+                self.running_server = Some(running);
+            }
+            Err(err) => {
+                self.srv_error = Some(err.to_string());
+            }
+        }
+    }
+
+    fn poll_running_server(&mut self) {
+        let Some(server) = self.running_server.as_mut() else {
+            return;
+        };
+        self.srv_last_logs = server.log_lines();
+        if let Some(code) = server.poll_exit() {
+            let log_path = server.log_path().to_path_buf();
+            self.running_server = None;
+            if code == 0 {
+                self.srv_status = "Server stopped cleanly.".to_string();
+            } else {
+                self.srv_error = Some(format!(
+                    "Server exited with code {code}. See {}",
+                    log_path.display()
+                ));
+            }
+        }
+    }
+
+    fn server_tab(&mut self, ui: &mut egui::Ui) {
+        let is_running = self.running_server.is_some();
+        let can_edit = !self.srv_setup_busy && !is_running;
+        let server_ready = self
+            .srv_config
+            .as_ref()
+            .is_some_and(|cfg| cfg.is_ready(&self.paths));
+
+        egui::ScrollArea::vertical()
+            .id_salt("server_tab_scroll")
+            .show(ui, |ui| {
+                ui.label("Set up and run a local Minecraft server on this computer.");
+                ui.add_space(6.0);
+
+                ui.group(|ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.label(egui::RichText::new("Local server setup").strong());
+                    ui.add_space(4.0);
+
+                    ui.add_enabled_ui(can_edit, |ui| {
+                        egui::Grid::new("server_setup_grid")
+                            .num_columns(2)
+                            .spacing([10.0, 6.0])
+                            .show(ui, |ui| {
+                                ui.label("Software");
+                                ui.horizontal(|ui| {
+                                    ui.radio_value(
+                                        &mut self.srv_kind,
+                                        ServerKind::Paper,
+                                        "Paper (plugins)",
+                                    );
+                                    ui.radio_value(
+                                        &mut self.srv_kind,
+                                        ServerKind::Vanilla,
+                                        "Vanilla",
+                                    );
+                                });
+                                ui.end_row();
+
+                                ui.label("Version");
+                                ui.horizontal(|ui| {
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.srv_version_text)
+                                            .hint_text("e.g. 1.21.4")
+                                            .desired_width(110.0),
+                                    );
+                                    let choices: Vec<String> = match self.srv_kind {
+                                        ServerKind::Paper => self.paper_versions.clone(),
+                                        ServerKind::Vanilla => {
+                                            let mut list: Vec<String> = self
+                                                .versions
+                                                .iter()
+                                                .map(|v| v.id.clone())
+                                                .collect();
+                                            for remote in &self.remote_versions {
+                                                if remote.kind == "release"
+                                                    && !list.contains(&remote.id)
+                                                {
+                                                    list.push(remote.id.clone());
+                                                }
+                                            }
+                                            list
+                                        }
+                                    };
+                                    egui::ComboBox::from_id_salt("srv_version_pick")
+                                        .selected_text("Pick")
+                                        .width(90.0)
+                                        .show_ui(ui, |ui| {
+                                            for ver in choices.iter().take(60) {
+                                                if ui
+                                                    .selectable_label(
+                                                        self.srv_version_text == *ver,
+                                                        ver,
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    self.srv_version_text = ver.clone();
+                                                }
+                                            }
+                                        });
+                                    if self.srv_kind == ServerKind::Paper {
+                                        if ui
+                                            .add_enabled(
+                                                !self.paper_loading,
+                                                egui::Button::new("Refresh"),
+                                            )
+                                            .on_hover_text("Fetch version list from PaperMC")
+                                            .clicked()
+                                        {
+                                            self.load_paper_versions();
+                                        }
+                                        if self.paper_loading {
+                                            ui.spinner();
+                                        }
+                                    }
+                                });
+                                ui.end_row();
+
+                                ui.label("Port");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.srv_port_text)
+                                        .desired_width(80.0),
+                                );
+                                ui.end_row();
+
+                                ui.label("RAM (MiB)");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.srv_ram_text)
+                                        .desired_width(80.0),
+                                );
+                                ui.end_row();
+
+                                ui.label("MOTD");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.srv_motd_text)
+                                        .desired_width(f32::INFINITY),
+                                );
+                                ui.end_row();
+                            });
+
+                        if self.srv_kind == ServerKind::Paper
+                            && let Some(err) = &self.paper_error
+                        {
+                            ui.label(
+                                egui::RichText::new(format!("Could not fetch Paper list: {err}"))
+                                    .small()
+                                    .color(egui::Color32::from_rgb(220, 140, 80)),
+                            );
+                        }
+
+                        ui.add_space(4.0);
+                        ui.checkbox(
+                            &mut self.srv_offline_mode,
+                            "Offline mode (allow LaunchBear clients without a Mojang account)",
+                        );
+                        ui.horizontal_wrapped(|ui| {
+                            ui.checkbox(
+                                &mut self.srv_eula_accepted,
+                                "I agree to the Minecraft EULA",
+                            );
+                            ui.hyperlink_to("Read EULA", "https://aka.ms/MinecraftEULA");
+                        });
+
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            if ui.button("Setup / Download server").clicked() {
+                                self.start_server_setup();
+                            }
+                            if ui
+                                .add_enabled(server_ready, egui::Button::new("Save settings"))
+                                .on_hover_text("Update server.toml, eula.txt, and server.properties")
+                                .clicked()
+                            {
+                                match self.save_server_settings() {
+                                    Ok(()) => {
+                                        self.srv_status = "Server settings saved.".to_string();
+                                    }
+                                    Err(err) => {
+                                        self.srv_error = Some(err);
+                                    }
+                                }
+                            }
+                        });
+                    });
+
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new(
+                            "Paper supports plugins in servers/local/plugins/. Paper's first \
+                             startup may download Mojang's base jar once; afterwards it runs offline.",
+                        )
+                        .small()
+                        .weak(),
+                    );
+                });
+
+                ui.add_space(6.0);
+                ui.group(|ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.label(egui::RichText::new("Controls").strong());
+                    ui.add_space(2.0);
+
+                    if let Some(running) = &self.running_server {
+                        let state = if running.is_stopping() {
+                            "Stopping"
+                        } else {
+                            "Running"
+                        };
+                        ui.label(format!(
+                            "{state}: {} {} on 127.0.0.1:{}",
+                            running.kind(),
+                            running.version(),
+                            running.port()
+                        ));
+                    } else if let Some(cfg) = &self.srv_config {
+                        let readiness = if cfg.is_ready(&self.paths) {
+                            "Ready"
+                        } else {
+                            "Jar missing"
+                        };
+                        match cfg.build {
+                            Some(build) => ui.label(format!(
+                                "{readiness}: {} {} (build {build}) on port {}",
+                                cfg.kind, cfg.version, cfg.port
+                            )),
+                            None => ui.label(format!(
+                                "{readiness}: {} {} on port {}",
+                                cfg.kind, cfg.version, cfg.port
+                            )),
+                        };
+                    } else {
+                        ui.label("Not set up yet. Pick a version above and click Setup / Download server.");
+                    }
+
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        if let Some(running) = self.running_server.as_mut() {
+                            if ui
+                                .add_enabled(
+                                    !running.is_stopping(),
+                                    egui::Button::new("Stop Server"),
+                                )
+                                .clicked()
+                            {
+                                if let Err(err) = running.request_stop() {
+                                    self.srv_error = Some(err.to_string());
+                                } else {
+                                    self.srv_status = "Stopping server ...".to_string();
+                                }
+                            }
+                            if running.is_stopping()
+                                && ui.button("Force Kill").clicked()
+                                && let Err(err) = running.kill()
+                            {
+                                self.srv_error = Some(err.to_string());
+                            }
+                        } else if ui
+                            .add_enabled(
+                                server_ready && !self.srv_setup_busy,
+                                egui::Button::new("Start Server"),
+                            )
+                            .clicked()
+                        {
+                            self.start_local_server();
+                        }
+
+                        if ui
+                            .button("Auto-join in Play tab")
+                            .on_hover_text("Fill 127.0.0.1 and this port into the Play tab Auto join box")
+                            .clicked()
+                        {
+                            let port = self
+                                .running_server
+                                .as_ref()
+                                .map(RunningServer::port)
+                                .or_else(|| self.srv_config.as_ref().map(|c| c.port))
+                                .or_else(|| self.srv_port_text.trim().parse::<u16>().ok())
+                                .unwrap_or(25565);
+                            self.server_text = "127.0.0.1".to_string();
+                            self.port_text = port.to_string();
+                            self.info = Some(format!(
+                                "Auto join set to 127.0.0.1:{port}."
+                            ));
+                            self.tab = Tab::Play;
+                        }
+                    });
+                });
+
+                if self.srv_setup_busy {
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(&self.srv_status);
+                    });
+                } else if !self.srv_status.is_empty() {
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new(&self.srv_status)
+                            .color(egui::Color32::from_rgb(130, 190, 130)),
+                    );
+                }
+                if let Some(err) = &self.srv_error {
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new(err).color(egui::Color32::from_rgb(220, 80, 80)),
+                    );
+                }
+
+                if is_running || !self.srv_last_logs.is_empty() {
+                    ui.add_space(6.0);
+                    ui.group(|ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.label(egui::RichText::new("Server console").strong());
+                        egui::ScrollArea::vertical()
+                            .id_salt("srv_console_scroll")
+                            .max_height(160.0)
+                            .stick_to_bottom(true)
+                            .show(ui, |ui| {
+                                for line in &self.srv_last_logs {
+                                    ui.label(egui::RichText::new(line).monospace().small());
+                                }
+                            });
+                        if let Some(running) = self.running_server.as_mut() {
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                let resp = ui.add(
+                                    egui::TextEdit::singleline(&mut self.srv_cmd_text)
+                                        .hint_text("Server command (e.g. op Bear, list)")
+                                        .desired_width(ui.available_width() - 60.0),
+                                );
+                                let enter =
+                                    resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                if (ui.button("Send").clicked() || enter)
+                                    && !self.srv_cmd_text.trim().is_empty()
+                                {
+                                    let cmd = self.srv_cmd_text.trim().to_string();
+                                    match running.send_command(&cmd) {
+                                        Ok(()) => {
+                                            self.srv_cmd_text.clear();
+                                            self.srv_error = None;
+                                        }
+                                        Err(err) => {
+                                            self.srv_error = Some(err.to_string());
+                                        }
+                                    }
+                                    if enter {
+                                        resp.request_focus();
+                                    }
+                                }
+                            });
+                        }
+                    });
+                }
+            });
+    }
+
     fn settings_tab(&mut self, ui: &mut egui::Ui) {
         ui.label(egui::RichText::new("Launcher settings").strong());
         ui.add_space(4.0);
@@ -1110,6 +1794,31 @@ impl GuiApp {
             }
             None => {}
         }
+
+        ui.add_space(12.0);
+        ui.separator();
+        ui.add_space(8.0);
+
+        ui.label(egui::RichText::new("Game settings").strong());
+        ui.add_space(4.0);
+
+        let mut disable_tutorial = self.config.disable_tutorial;
+        if ui
+            .checkbox(&mut disable_tutorial, "Disable tutorial mode")
+            .on_hover_text(
+                "Sets tutorialStep:none in game/options.txt before starting Minecraft so the \
+                 in-game tutorial popups stay off.",
+            )
+            .changed()
+        {
+            self.config.disable_tutorial = disable_tutorial;
+            let _ = self.paths.save_config(&self.config);
+        }
+        ui.label(
+            egui::RichText::new("Writes tutorialStep:none to game/options.txt when the game starts.")
+                .small()
+                .weak(),
+        );
     }
 }
 
@@ -1134,11 +1843,20 @@ impl eframe::App for GuiApp {
         self.poll_install();
         self.poll_import();
         self.poll_update_check();
+        self.poll_paper_versions();
+        self.poll_server_setup();
+        self.poll_running_server();
 
-        if self.game.is_some() {
-            // Minecraft runs for a long time; poll its exit code slowly.
+        if self.game.is_some()
+            || self.running_server.is_some()
+            || self.srv_setup_busy
+            || self.paper_loading
+        {
             ctx.request_repaint_after(Duration::from_millis(250));
-            return;
+            if self.game.is_some() {
+                // Minecraft runs for a long time; poll its exit code slowly.
+                return;
+            }
         }
         if self.remote_loading || self.install_busy || self.update_busy {
             ctx.request_repaint_after(Duration::from_millis(250));
@@ -1167,6 +1885,15 @@ impl eframe::App for GuiApp {
 
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut self.tab, Tab::Play, "Play");
+                if ui
+                    .selectable_value(&mut self.tab, Tab::Server, "Server")
+                    .clicked()
+                    && self.paper_versions.is_empty()
+                    && !self.paper_loading
+                    && self.paper_error.is_none()
+                {
+                    self.load_paper_versions();
+                }
                 ui.selectable_value(&mut self.tab, Tab::Install, "Install versions");
                 ui.selectable_value(&mut self.tab, Tab::Settings, "Settings");
             });
@@ -1186,6 +1913,7 @@ impl eframe::App for GuiApp {
 
             match self.tab {
                 Tab::Play => self.play_tab(ui),
+                Tab::Server => self.server_tab(ui),
                 Tab::Install => self.install_tab(ui),
                 Tab::Settings => self.settings_tab(ui),
             }

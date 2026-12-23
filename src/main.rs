@@ -9,8 +9,11 @@ use mc_offline_launcher::config::LauncherPaths;
 use mc_offline_launcher::java_runtime::ensure_java_runtime;
 use mc_offline_launcher::launcher::LAUNCHER_BRAND;
 use mc_offline_launcher::{
-    CachedVersion, LaunchRequest, LauncherConfig, build_launch_plan, choose_java, list_cached,
-    remote_version_list, remove_unused_java, remove_version, sync,
+    CachedVersion, DEFAULT_SERVER_NAME, LaunchRequest, LauncherConfig, ServerKind,
+    ServerSetupRequest, build_launch_plan, build_server_plan, choose_java, fetch_paper_versions,
+    list_cached, load_server_config, remote_version_list, remove_unused_java, remove_version,
+    server::{DEFAULT_SERVER_MOTD, eula_is_accepted},
+    setup_server, sync,
 };
 
 #[derive(Parser, Debug)]
@@ -77,6 +80,10 @@ enum Command {
         #[arg(long, value_name = "DIR")]
         game_dir: Option<PathBuf>,
 
+        /// Disable the in-game tutorial popups (`tutorialStep:none` in options.txt)
+        #[arg(long)]
+        disable_tutorial: bool,
+
         /// Show the java command without starting the game
         #[arg(long)]
         dry_run: bool,
@@ -128,9 +135,92 @@ enum Command {
         port: Option<u16>,
         #[arg(long = "default-version", value_name = "VERSION")]
         default_version: Option<String>,
+        #[arg(long = "disable-tutorial", value_name = "BOOL")]
+        disable_tutorial: Option<bool>,
         /// Print the saved profile
         #[arg(long)]
         show: bool,
+    },
+
+    /// Set up and run a local Paper or Vanilla Minecraft server
+    Server {
+        #[command(subcommand)]
+        action: ServerCommand,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum ServerCommand {
+    /// Download and configure a local server (needs internet)
+    Setup {
+        /// Server profile name under `<data-dir>/servers/`
+        #[arg(long, default_value = DEFAULT_SERVER_NAME, value_name = "NAME")]
+        name: String,
+
+        /// Server software: `paper` or `vanilla`
+        #[arg(long, default_value = "paper", value_name = "KIND")]
+        kind: ServerKind,
+
+        /// Minecraft version; defaults to `default_version` in config.toml
+        #[arg(short, long, value_name = "VERSION")]
+        version: Option<String>,
+
+        /// TCP port for the server
+        #[arg(long, default_value_t = 25565, value_name = "PORT")]
+        port: u16,
+
+        /// Heap size in MiB
+        #[arg(long, default_value_t = 2048, value_name = "MB")]
+        ram: u32,
+
+        /// Enable Mojang authentication (`online-mode=true`). Off by default for LaunchBear offline clients
+        #[arg(long)]
+        online_mode: bool,
+
+        /// Server message of the day
+        #[arg(long, default_value = DEFAULT_SERVER_MOTD, value_name = "TEXT")]
+        motd: String,
+
+        /// Accept the Minecraft EULA (`eula=true` in eula.txt)
+        #[arg(long)]
+        accept_eula: bool,
+    },
+
+    /// Start a configured local server offline
+    Start {
+        /// Server profile name under `<data-dir>/servers/`
+        #[arg(long, default_value = DEFAULT_SERVER_NAME, value_name = "NAME")]
+        name: String,
+
+        /// Override the saved server port
+        #[arg(long, value_name = "PORT")]
+        port: Option<u16>,
+
+        /// Override the saved heap size in MiB
+        #[arg(long, value_name = "MB")]
+        ram: Option<u32>,
+
+        /// Override the Java executable
+        #[arg(long, value_name = "JAVA")]
+        java: Option<String>,
+
+        /// Show the java command without starting the server
+        #[arg(long)]
+        dry_run: bool,
+    },
+
+    /// List Minecraft versions offered by PaperMC
+    Versions {
+        /// Print only the first N versions (0 = all)
+        #[arg(long, default_value_t = 20, value_name = "N")]
+        limit: usize,
+    },
+
+    /// Show status for a configured local server
+    Status {
+        /// Server profile name under `<data-dir>/servers/`
+        #[arg(long, default_value = DEFAULT_SERVER_NAME, value_name = "NAME")]
+        name: String,
     },
 }
 
@@ -163,9 +253,19 @@ fn run(cli: Cli) -> Result<ExitCode> {
             java,
             ram,
             game_dir,
+            disable_tutorial,
             dry_run,
         } => run_launch(
-            &paths, version, username, server, port, java, ram, game_dir, dry_run,
+            &paths,
+            version,
+            username,
+            server,
+            port,
+            java,
+            ram,
+            game_dir,
+            disable_tutorial,
+            dry_run,
         ),
         Command::List => run_list(&paths),
         Command::Java { version } => run_java(&paths, version),
@@ -178,6 +278,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             server,
             port,
             default_version,
+            disable_tutorial,
             show,
         } => run_config(
             &paths,
@@ -187,8 +288,10 @@ fn run(cli: Cli) -> Result<ExitCode> {
             server,
             port,
             default_version,
+            disable_tutorial,
             show,
         ),
+        Command::Server { action } => run_server(&paths, action),
     }
 }
 
@@ -247,6 +350,7 @@ fn run_launch(
     java: Option<String>,
     ram: Option<u32>,
     game_dir: Option<PathBuf>,
+    disable_tutorial: bool,
     dry_run: bool,
 ) -> Result<ExitCode> {
     let config = paths.load_config()?;
@@ -266,6 +370,7 @@ fn run_launch(
             .or(config.server_ip.clone())
             .map(|host| (host, port.unwrap_or(config.server_port))),
         game_dir: game_dir.unwrap_or_else(|| paths.data_dir().join("game")),
+        disable_tutorial: disable_tutorial || config.disable_tutorial,
     };
 
     let mut request = request;
@@ -484,6 +589,7 @@ fn run_config(
     server: Option<String>,
     port: Option<u16>,
     default_version: Option<String>,
+    disable_tutorial: Option<bool>,
     show: bool,
 ) -> Result<ExitCode> {
     let mut config = paths.load_config()?;
@@ -513,6 +619,10 @@ fn run_config(
         config.default_version = Some(value);
         changed = true;
     }
+    if let Some(value) = disable_tutorial {
+        config.disable_tutorial = value;
+        changed = true;
+    }
 
     if changed {
         paths.save_config(&config)?;
@@ -524,19 +634,150 @@ fn run_config(
     Ok(ExitCode::SUCCESS)
 }
 
+fn run_server(paths: &LauncherPaths, action: ServerCommand) -> Result<ExitCode> {
+    let config = paths.load_config()?;
+    match action {
+        ServerCommand::Setup {
+            name,
+            kind,
+            version,
+            port,
+            ram,
+            online_mode,
+            motd,
+            accept_eula,
+        } => {
+            let version = version.or(config.default_version.clone()).ok_or_else(|| {
+                anyhow!(
+                    "no version given; pass --version or run `mc-offline config --default-version <VERSION>`"
+                )
+            })?;
+            let request = ServerSetupRequest {
+                name,
+                kind,
+                version,
+                port,
+                ram_mb: ram,
+                offline_mode: !online_mode,
+                motd,
+                accept_eula,
+                configured_java: config.java_path,
+            };
+            let progress = |message: &str| println!("{message}");
+            let report = setup_server(paths, &request, &progress)?;
+            let action_word = if report.downloaded {
+                "Downloaded"
+            } else {
+                "Already cached"
+            };
+            match report.config.build {
+                Some(build) => println!(
+                    "{action_word} {} {} (build {build}) in {}",
+                    report.config.kind,
+                    report.config.version,
+                    report.server_dir.display()
+                ),
+                None => println!(
+                    "{action_word} {} {} in {}",
+                    report.config.kind,
+                    report.config.version,
+                    report.server_dir.display()
+                ),
+            }
+            if let Some(warning) = &report.java_warning {
+                eprintln!("warning: {warning}");
+            }
+            if !report.config.eula_accepted {
+                println!(
+                    "Note: EULA is not accepted yet. Re-run with --accept-eula or accept it in the Server tab before starting."
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        ServerCommand::Start {
+            name,
+            port,
+            ram,
+            java,
+            dry_run,
+        } => {
+            let configured_java = java.unwrap_or(config.java_path);
+            let plan = build_server_plan(paths, &name, &configured_java, port, ram)?;
+            if dry_run {
+                println!("{}", plan.describe());
+                return Ok(ExitCode::SUCCESS);
+            }
+            println!(
+                "{LAUNCHER_BRAND}: starting {} {} server `{}` on port {}",
+                plan.kind, plan.version, plan.name, plan.port
+            );
+            println!("Server dir:  {}", plan.server_dir.display());
+            println!("Java:        {}", plan.java);
+            println!(
+                "Offline:     {}",
+                if plan.offline_mode { "yes" } else { "no" }
+            );
+            let code = plan.run_foreground()?;
+            Ok(ExitCode::from((code & 0xff) as u8))
+        }
+        ServerCommand::Versions { limit } => {
+            let versions = fetch_paper_versions()?;
+            let count = if limit == 0 {
+                versions.len()
+            } else {
+                versions.len().min(limit)
+            };
+            for version in versions.iter().take(count) {
+                println!("{version}");
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        ServerCommand::Status { name } => {
+            match load_server_config(paths, &name)? {
+                None => {
+                    println!(
+                        "Server `{name}` is not set up yet ({}).",
+                        paths.server_dir(&name).display()
+                    );
+                }
+                Some(cfg) => {
+                    let dir = paths.server_dir(&name);
+                    let jar_exists = cfg.jar_path(paths).is_file();
+                    let eula_ok = cfg.eula_accepted || eula_is_accepted(&dir);
+                    println!("name         = {}", cfg.name);
+                    println!("kind         = {}", cfg.kind);
+                    println!("version      = {}", cfg.version);
+                    if let Some(build) = cfg.build {
+                        println!("build        = {build}");
+                    }
+                    println!("jar          = {} ({})", cfg.jar_file, if jar_exists { "ready" } else { "missing" });
+                    println!("port         = {}", cfg.port);
+                    println!("ram_mb       = {}", cfg.ram_mb);
+                    println!("offline_mode = {}", cfg.offline_mode);
+                    println!("eula         = {}", if eula_ok { "accepted" } else { "not accepted" });
+                    println!("motd         = {}", cfg.motd);
+                    println!("dir          = {}", dir.display());
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+    }
+}
+
 fn print_config(config: &LauncherConfig) {
-    println!("username        = {}", config.username);
-    println!("java_path       = {}", config.java_path);
+    println!("username         = {}", config.username);
+    println!("java_path        = {}", config.java_path);
     println!(
-        "default_version = {}",
+        "default_version  = {}",
         config.default_version.as_deref().unwrap_or("-")
     );
     println!(
-        "server_ip       = {}",
+        "server_ip        = {}",
         config.server_ip.as_deref().unwrap_or("-")
     );
-    println!("server_port     = {}", config.server_port);
-    println!("ram_mb          = {}", config.ram_mb);
+    println!("server_port      = {}", config.server_port);
+    println!("ram_mb           = {}", config.ram_mb);
+    println!("disable_tutorial = {}", config.disable_tutorial);
 }
 
 fn format_bytes(bytes: u64) -> String {

@@ -141,7 +141,11 @@ impl Downloader {
         let client = Client::builder()
             .timeout(Duration::from_secs(120))
             .connect_timeout(Duration::from_secs(20))
-            .user_agent(concat!("mc-offline-launcher/", env!("CARGO_PKG_VERSION")))
+            .user_agent(concat!(
+                "LaunchBear/",
+                env!("CARGO_PKG_VERSION"),
+                " (https://github.com/Aureustaur/LaunchBear)"
+            ))
             .build()?;
         Ok(Self {
             client,

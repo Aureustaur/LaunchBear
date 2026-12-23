@@ -5,11 +5,11 @@
 
   **Offline-first Minecraft: Java Edition launcher in Rust. One download, then the game starts with no account, no network, and no telemetry.**
 
-  [![Version: v1.0.1](https://img.shields.io/badge/Version-v1.0.1-success.svg)](https://github.com/Aureustaur/LaunchBear/releases)
+  [![Version: v1.1.0](https://img.shields.io/badge/Version-v1.1.0-success.svg)](https://github.com/Aureustaur/LaunchBear/releases)
   [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
   [![Platform: Linux | macOS | Windows](https://img.shields.io/badge/Platform-Linux_%7C_macOS_%7C_Windows-orange.svg)](#build)
   [![Stack: Rust | egui](https://img.shields.io/badge/Stack-Rust_%7C_egui-red.svg)](#architecture)
-  [![Tests: 49 passing](https://img.shields.io/badge/Tests-49_passing-brightgreen.svg)](#testing)
+  [![Tests: 67 passing](https://img.shields.io/badge/Tests-67_passing-brightgreen.svg)](#testing)
   [![Local-First: No Account | No Telemetry](https://img.shields.io/badge/Local--First-No_Account_%7C_No_Telemetry-success.svg)](#how-it-stays-offline)
 
   [**Releases**](https://github.com/Aureustaur/LaunchBear/releases) · [**Report Bug**](https://github.com/Aureustaur/LaunchBear/issues) · [**Request Feature**](https://github.com/Aureustaur/LaunchBear/issues)
@@ -62,18 +62,18 @@ The official launcher wants an account and a network connection every time. A LA
 
 ## Install
 
-The release page holds one file for each system. A tag such as `v1.0.1` makes GitHub Actions build them and attach them to the release.
+The release page holds one file for each system. A tag such as `v1.1.0` makes GitHub Actions build them and attach them to the release.
 
 | System | File | Install |
 | :--- | :--- | :--- |
-| Debian, Ubuntu, Mint | `launchbear_1.0.1_amd64.deb` | `sudo apt install ./launchbear_1.0.1_amd64.deb` |
-| Fedora, openSUSE | `launchbear-1.0.1-1.x86_64.rpm` | `sudo dnf install ./launchbear-1.0.1-1.x86_64.rpm` |
-| Arch, CachyOS, Manjaro | `launchbear-1.0.1-1-x86_64.pkg.tar.zst` | `sudo pacman -U ./launchbear-1.0.1-1-x86_64.pkg.tar.zst` |
-| Windows 10 and 11 | `launchbear-1.0.1-windows-x86_64.zip` | Unpack it, then run `mc-offline-gui.exe` |
+| Debian, Ubuntu, Mint | `launchbear_1.1.0_amd64.deb` | `sudo apt install ./launchbear_1.1.0_amd64.deb` |
+| Fedora, openSUSE | `launchbear-1.1.0-1.x86_64.rpm` | `sudo dnf install ./launchbear-1.1.0-1.x86_64.rpm` |
+| Arch, CachyOS, Manjaro | `launchbear-1.1.0-1-x86_64.pkg.tar.zst` | `sudo pacman -U ./launchbear-1.1.0-1-x86_64.pkg.tar.zst` |
+| Windows 10 and 11 | `launchbear-1.1.0-windows-x86_64.zip` | Unpack it, then run `mc-offline-gui.exe` |
 
 Each Linux package puts `mc-offline` and `mc-offline-gui` in `/usr/bin`, a menu entry named **LaunchBear**, the icon and the licence. The Windows zip holds the two `.exe` files, the licence and this README. Windows may warn that the program is unsigned; press **More info**, then **Run anyway**.
 
-**Arch, CachyOS and Manjaro.** Download `launchbear-1.0.1-1-x86_64.pkg.tar.zst` first. Then check the name and the folder:
+**Arch, CachyOS and Manjaro.** Download `launchbear-1.1.0-1-x86_64.pkg.tar.zst` first. Then check the name and the folder:
 
 ```sh
 ls -l ~/Downloads/*launchbear*
@@ -82,7 +82,7 @@ ls -l ~/Downloads/*launchbear*
 Run `pacman -U` on the full path that this line prints:
 
 ```sh
-sudo pacman -U ~/Downloads/launchbear-1.0.1-1-x86_64.pkg.tar.zst
+sudo pacman -U ~/Downloads/launchbear-1.1.0-1-x86_64.pkg.tar.zst
 ```
 
 Do not put `--` after `-U`. pacman answers `invalid option -- '-'`. A wrong folder or a wrong name gives `could not find or read package`.
@@ -113,7 +113,7 @@ The links point at `target/release`, so a new build is used at once.
 To make the packages by hand, after a release build:
 
 ```sh
-sh packaging/make-packages.sh 1.0.1 target/release dist
+sh packaging/make-packages.sh 1.1.0 target/release dist
 ```
 
 This writes the `.deb`, the Arch package and — when `rpmbuild` is installed — the `.rpm` into `dist/`. `PACKAGES=deb` or `PACKAGES=rpm,arch` picks some of them.
@@ -132,6 +132,8 @@ mc-offline launch --dry-run         # print the java command, start nothing
 mc-offline remove --version 1.20.1  # free disk space
 mc-offline java --version 17        # fetch a Java runtime into the cache
 mc-offline config --username Steve --default-version 1.21.11
+mc-offline server setup --kind paper --version 1.21.4 --accept-eula
+mc-offline server start
 ```
 
 | Command | What it does |
@@ -143,6 +145,7 @@ mc-offline config --username Steve --default-version 1.21.11
 | `java` | Downloads a Java runtime into the cache. |
 | `remove` | Deletes cached versions; `--partial` drops half downloads. |
 | `config` | Saves default values to `config.toml`. |
+| `server` | Sets up and runs a local Paper or Vanilla server (`setup`, `start`, `versions`, `status`). |
 
 ---
 
@@ -151,10 +154,11 @@ mc-offline config --username Steve --default-version 1.21.11
 Start LaunchBear with `mc-offline-gui` or from the menu entry.
 
 - **Play** tab: user name, version, and the **Play Offline** button. A line under the button says the game starts from the local cache, with no account and no internet. **Save as default** keeps the version. **Remove version** deletes it after a second click. **Disk use** lists every cached version and Java runtime with its size.
-- **Server (optional)** and **Port**: they only join that server as the game starts. Leave them empty and use the in-game Multiplayer screen.
+- **Auto join** box (**Server** and **Port**): optionally join a server automatically as the game starts (default port `25565`). Leave **Server** empty for a normal start and use the in-game Multiplayer screen.
+- **Server** tab: set up and run a local **Paper** (plugin-ready, via the PaperMC Fill v3 API) or **Vanilla** Minecraft server under `<data-dir>/servers/local/`. Pick a version, port, RAM, MOTD, offline mode, and accept the Minecraft EULA, then download, start/stop, send console commands, or click **Auto-join in Play tab**. Paper's first startup may download Mojang's base jar once; after that the server runs offline.
 - **Import from .minecraft**: copies your player name, `options.txt`, worlds, servers, resource packs, shader packs, `mods/` and `config/`. Existing files stay. Plain Minecraft does not load mods, so the note says they need Fabric or Forge.
 - **Install versions** tab: the Mojang list with dates and installed markers. Installed versions start checked. Uncheck one and press **Remove** to delete it.
-- **Settings** tab: launcher settings. The checkbox **Look for a new launcher version when the window opens** turns the GitHub check on and is saved in `config.toml`. **Check now** runs the same check once. When a newer release is out, the window shows its version and a link above the tabs. When the check cannot reach GitHub, the window says so and the game still starts.
+- **Settings** tab: launcher and game settings. The checkbox **Look for a new launcher version when the window opens** turns the GitHub check on and is saved in `config.toml`. **Check now** runs the same check once. When a newer release is out, the window shows its version and a link above the tabs. When the check cannot reach GitHub, the window says so and the game still starts. Under **Game settings**, the checkbox **Disable tutorial mode** writes `tutorialStep:none` to `game/options.txt` before starting Minecraft (saved in `config.toml`) so the in-game tutorial popups stay off.
 
 ---
 
@@ -201,6 +205,7 @@ The window fetches the Mojang version list for the Install tab. It asks GitHub f
 - **`src/java_runtime.rs`**: Temurin JDK fetch, SHA256 check and unpack.
 - **`src/config.rs`**: data folder, cache paths and `config.toml`.
 - **`src/update.rs`**: the optional GitHub release check and the version compare.
+- **`src/server.rs`**: local Paper and Vanilla server setup, config, and process control.
 - **`src/main.rs`**: the `mc-offline` command line.
 - **`src/bin/gui.rs`**: the LaunchBear window.
 

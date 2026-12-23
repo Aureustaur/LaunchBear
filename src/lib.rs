@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 
 pub use config::{LauncherConfig, LauncherPaths};
 pub use error::{LauncherError, Result};
-pub use launcher::{JavaChoice, LaunchOptions, LaunchPlan};
+pub use launcher::{JavaChoice, LEGACY_JAVA_MAJOR, LaunchOptions, LaunchOutcome, LaunchPlan};
 pub use manifest::Platform;
 pub use update::{UpdateCheck, check_latest};
 
@@ -185,21 +185,24 @@ pub fn sync_with_progress(
     // A playable cache needs a Java that fits the version. Fetch one into the
     // cache when this machine has none, so the first launch needs no manual
     // Java install. `launch` only reads the cached copy.
-    if let Some(required) = details.java_version.as_ref().map(|java| java.major_version) {
-        let configured = paths
-            .load_config()
-            .map(|config| config.java_path)
-            .unwrap_or_else(|_| "java".to_string());
-        if choose_java(paths, &configured, Some(required)).found != Some(required) {
-            progress(&format!("{version_id}: Java {required} runtime"));
-            match java_runtime::ensure_java_runtime(paths, required, progress) {
-                Ok(java) => progress(&format!("{version_id}: Java {required} at {java}")),
-                Err(err) => {
-                    report.java_warning = Some(format!(
-                        "Java {required} is not in the cache: {err}; install a Java {required} by \
-                         hand or run sync again"
-                    ))
-                }
+    let required = details
+        .java_version
+        .as_ref()
+        .map(|java| java.major_version)
+        .unwrap_or(LEGACY_JAVA_MAJOR);
+    let configured = paths
+        .load_config()
+        .map(|config| config.java_path)
+        .unwrap_or_else(|_| "java".to_string());
+    if choose_java(paths, &configured, Some(required)).found != Some(required) {
+        progress(&format!("{version_id}: Java {required} runtime"));
+        match java_runtime::ensure_java_runtime(paths, required, progress) {
+            Ok(java) => progress(&format!("{version_id}: Java {required} at {java}")),
+            Err(err) => {
+                report.java_warning = Some(format!(
+                    "Java {required} is not in the cache: {err}; install a Java {required} by \
+                     hand or run sync again"
+                ))
             }
         }
     }
@@ -626,9 +629,6 @@ pub struct RemovedJava {
     pub files: usize,
     pub freed_bytes: u64,
 }
-
-/// Versions before 1.6 have no `javaVersion` field; they run on Java 8.
-pub const LEGACY_JAVA_MAJOR: u32 = 8;
 
 /// The Java majors that cached versions still need.
 pub fn needed_java_majors(paths: &LauncherPaths) -> Result<HashSet<u32>> {

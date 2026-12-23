@@ -191,6 +191,18 @@ on a Fedora system. The Windows zip was listed, not run on Windows.
 
 The release notes list the four files and the install command for each.
 
+### Release v1.0.1
+
+Fixes startup, packaging, and Minecraft launch issues found after 1.0.0:
+
+- Static AWS-LC linking via `.cargo/config.toml` and CI env vars (`AWS_LC_SYS_USE_SYSTEM=0`, `AWS_LC_SYS_STATIC=1`), preventing missing `libcrypto-awslc.so.1` runtime errors.
+- OpenGL (`glow`) fallback alongside `wgpu` in `eframe` (with optional `LAUNCHBEAR_RENDERER=wgpu|glow`), single logo decode at startup, and `<data-dir>/crash.log` for panics and renderer failures.
+- Linux CI switched to `ubuntu-22.04` (glibc 2.35) with updated `.deb`, `.rpm`, and Arch Wayland/EGL/GL dependencies (Vulkan optional/recommended).
+- Legacy Minecraft versions without `javaVersion` now default to Java 8 in both `sync` and launch planning.
+- Cross-platform Java discovery (Windows JDK folders, macOS `Contents/Home/bin/java`, bare `java` on `PATH`, and macOS `-XstartOnFirstThread`).
+- GUI captures Minecraft stdout/stderr to `<data-dir>/last-launch.log` and shows the tail on non-zero exit; CLI `launch` reuses the already-built `LaunchPlan`.
+- 49 unit tests pass.
+
 ### Git
 
 `main` is public at <https://github.com/Aureustaur/launchbear>. The review

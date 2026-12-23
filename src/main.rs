@@ -9,8 +9,8 @@ use mc_offline_launcher::config::LauncherPaths;
 use mc_offline_launcher::java_runtime::ensure_java_runtime;
 use mc_offline_launcher::launcher::LAUNCHER_BRAND;
 use mc_offline_launcher::{
-    CachedVersion, LaunchRequest, LauncherConfig, build_launch_plan, choose_java, launch,
-    list_cached, remote_version_list, remove_unused_java, remove_version, sync,
+    CachedVersion, LaunchRequest, LauncherConfig, build_launch_plan, choose_java, list_cached,
+    remote_version_list, remove_unused_java, remove_version, sync,
 };
 
 #[derive(Parser, Debug)]
@@ -307,7 +307,7 @@ fn run_launch(
 
     println!("Java:        {}", plan.java);
     println!("Starting Minecraft ...");
-    let code = launch(paths, &request)?;
+    let code = plan.run()?;
     Ok(ExitCode::from((code & 0xff) as u8))
 }
 

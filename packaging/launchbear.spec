@@ -5,7 +5,7 @@ Summary: Offline-first Minecraft: Java Edition launcher
 License: Apache-2.0
 URL: https://github.com/Aureustaur/LaunchBear
 AutoReqProv: no
-Requires: glibc >= 2.34
+Requires: glibc >= 2.35, libX11, libxkbcommon, wayland-client, mesa-libGL, mesa-libEGL
 
 %description
 LaunchBear fills a cache once, then starts Minecraft: Java Edition from local

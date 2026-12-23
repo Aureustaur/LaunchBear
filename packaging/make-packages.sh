@@ -60,8 +60,8 @@ Maintainer: Aureus K'Tharr <aureustaur@users.noreply.github.com>
 Section: games
 Priority: optional
 Installed-Size: $size
-Depends: libc6 (>= 2.34), libgcc-s1, libx11-6, libxkbcommon0, libwayland-client0, libgl1
-Recommends: java-runtime | default-jre
+Depends: libc6 (>= 2.35), libgcc-s1, libx11-6, libxkbcommon0, libwayland-client0, libgl1, libegl1
+Recommends: java-runtime | default-jre, libvulkan1
 Homepage: https://github.com/Aureustaur/LaunchBear
 Description: Offline-first Minecraft: Java Edition launcher
  LaunchBear fills a cache once, then starts Minecraft: Java Edition from
@@ -111,7 +111,9 @@ license = Apache-2.0
 depend = glibc
 depend = libx11
 depend = libxkbcommon
+depend = wayland
 depend = mesa
+optdepend = vulkan-icd-loader: Vulkan renderer (falls back to OpenGL)
 EOF
     # pacman checks the files against the list in .MTREE.
     (cd "$root" && bsdtar -czf .MTREE --format=mtree \

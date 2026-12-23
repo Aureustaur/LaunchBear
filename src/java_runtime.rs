@@ -255,6 +255,10 @@ fn find_java_root(dir: &Path) -> Option<PathBuf> {
     if dir.join("bin").join(java_name).is_file() {
         return Some(dir.to_path_buf());
     }
+    let mac_home = dir.join("Contents").join("Home");
+    if mac_home.join("bin").join(java_name).is_file() {
+        return Some(mac_home);
+    }
     let mut entries: Vec<PathBuf> = fs::read_dir(dir)
         .ok()?
         .filter_map(|entry| entry.ok())
@@ -262,9 +266,16 @@ fn find_java_root(dir: &Path) -> Option<PathBuf> {
         .filter(|path| path.is_dir())
         .collect();
     entries.sort();
-    entries
-        .into_iter()
-        .find(|path| path.join("bin").join(java_name).is_file())
+    for path in entries {
+        if path.join("bin").join(java_name).is_file() {
+            return Some(path);
+        }
+        let mac_home = path.join("Contents").join("Home");
+        if mac_home.join("bin").join(java_name).is_file() {
+            return Some(mac_home);
+        }
+    }
+    None
 }
 
 #[cfg(test)]

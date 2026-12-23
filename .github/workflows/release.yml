@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   linux-packages:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
 
@@ -22,6 +22,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
 
       - name: Build
+        env:
+          AWS_LC_SYS_USE_SYSTEM: "0"
+          AWS_LC_SYS_STATIC: "1"
         run: cargo build --release --locked
 
       - name: Make the .deb, .rpm and Arch packages
@@ -46,6 +49,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
 
       - name: Build
+        env:
+          AWS_LC_SYS_USE_SYSTEM: "0"
+          AWS_LC_SYS_STATIC: "1"
         run: cargo build --release --locked
 
       - name: Make the zip

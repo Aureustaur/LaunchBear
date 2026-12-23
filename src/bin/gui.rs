@@ -6,19 +6,21 @@
 //! network; the update check does only when the user turns it on.
 
 use std::collections::HashSet;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
 use mc_offline_launcher::config::{LauncherConfig, LauncherPaths};
-use mc_offline_launcher::{
-    CachedVersion, ImportReport, JavaRuntime, LEGACY_JAVA_MAJOR, LaunchRequest, RemoteVersion,
-    build_launch_plan, check_latest, choose_java, find_minecraft_dir, import_minecraft_data,
-    list_cached, list_java_runtimes, remote_version_list, remove_unused_java, remove_version,
-    sync_with_progress, update::current_version,
-};
 use mc_offline_launcher::update::UpdateCheck;
+use mc_offline_launcher::{
+    CachedVersion, ImportReport, JavaRuntime, LEGACY_JAVA_MAJOR, LaunchOutcome, LaunchRequest,
+    RemoteVersion, build_launch_plan, check_latest, choose_java, find_minecraft_dir,
+    import_minecraft_data, list_cached, list_java_runtimes, remote_version_list,
+    remove_unused_java, remove_version, sync_with_progress, update::current_version,
+};
 
 /// The logo is compiled into the binary, so the window needs no extra file.
 const LOGO_JPEG: &[u8] = include_bytes!("../../LaunchBear_icon.jpeg");
@@ -38,7 +40,11 @@ fn logo_rgba() -> (u32, u32, Vec<u8>) {
 enum Status {
     Idle,
     Running,
-    Finished(i32),
+    Finished {
+        code: i32,
+        log_path: PathBuf,
+        tail: String,
+    },
     Failed(String),
 }
 
@@ -75,7 +81,7 @@ struct GuiApp {
     versions: Vec<CachedVersion>,
     selected_version: Option<String>,
     status: Status,
-    game: Option<Receiver<Result<i32, String>>>,
+    game: Option<Receiver<Result<LaunchOutcome, String>>>,
     last_refresh: Instant,
     remote_versions: Vec<RemoteVersion>,
     remote_loading: bool,
@@ -133,11 +139,11 @@ fn remote_label(version: &RemoteVersion, installed: bool, removing: bool) -> Str
 }
 
 impl GuiApp {
-    fn new(paths: LauncherPaths, ctx: &egui::Context) -> Self {
-        let (width, height, rgba) = logo_rgba();
+    fn new(paths: LauncherPaths, logo_data: (u32, u32, &[u8]), ctx: &egui::Context) -> Self {
+        let (width, height, rgba) = logo_data;
         let logo = ctx.load_texture(
             "launchbear",
-            egui::ColorImage::from_rgba_unmultiplied([width as usize, height as usize], &rgba),
+            egui::ColorImage::from_rgba_unmultiplied([width as usize, height as usize], rgba),
             egui::TextureOptions::LINEAR,
         );
         let config = paths.load_config().unwrap_or_default();
@@ -308,9 +314,10 @@ impl GuiApp {
         self.config.default_version = Some(version);
         let _ = self.paths.save_config(&self.config);
 
+        let log_path = self.paths.data_dir().join("last-launch.log");
         let (sender, receiver) = channel();
         std::thread::spawn(move || {
-            let _ = sender.send(plan.run().map_err(|err| err.to_string()));
+            let _ = sender.send(plan.run_logged(&log_path).map_err(|err| err.to_string()));
         });
         self.game = Some(receiver);
         self.status = Status::Running;
@@ -321,8 +328,12 @@ impl GuiApp {
             return;
         };
         match receiver.try_recv() {
-            Ok(Ok(code)) => {
-                self.status = Status::Finished(code);
+            Ok(Ok(outcome)) => {
+                self.status = Status::Finished {
+                    code: outcome.exit_code,
+                    log_path: outcome.log_path,
+                    tail: outcome.tail,
+                };
                 self.game = None;
             }
             Ok(Err(message)) => {
@@ -778,11 +789,38 @@ impl GuiApp {
             Status::Running => {
                 ui.label("Minecraft started. This window stays open until the game ends.");
             }
-            Status::Finished(code) => {
+            Status::Finished {
+                code,
+                log_path,
+                tail,
+            } => {
                 if *code == 0 {
                     ui.label("Minecraft closed.");
                 } else {
-                    ui.label(format!("Minecraft closed with exit code {code}."));
+                    ui.label(
+                        egui::RichText::new(format!("Minecraft closed with exit code {code}."))
+                            .color(egui::Color32::from_rgb(220, 80, 80)),
+                    );
+                    ui.label(
+                        egui::RichText::new(format!("Log: {}", log_path.display()))
+                            .small()
+                            .weak(),
+                    );
+                    if !tail.is_empty() {
+                        ui.add_space(4.0);
+                        egui::ScrollArea::vertical()
+                            .id_salt("launch_error_tail")
+                            .max_height(130.0)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(tail).monospace().small(),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+                    }
                 }
             }
             Status::Failed(message) => {
@@ -1168,6 +1206,30 @@ fn parse_data_dir() -> Option<PathBuf> {
     None
 }
 
+fn append_crash_log(paths: &LauncherPaths, message: &str) {
+    let dir = paths.data_dir();
+    if fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    let log_path = dir.join("crash.log");
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(log_path) {
+        let _ = writeln!(file, "{message}");
+    }
+}
+
+fn selected_renderers() -> Vec<eframe::Renderer> {
+    match std::env::var("LAUNCHBEAR_RENDERER")
+        .ok()
+        .as_deref()
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("glow") | Some("gl") | Some("opengl") => vec![eframe::Renderer::Glow],
+        Some("wgpu") | Some("vulkan") => vec![eframe::Renderer::Wgpu],
+        _ => vec![eframe::Renderer::Wgpu, eframe::Renderer::Glow],
+    }
+}
+
 fn main() -> eframe::Result<()> {
     let paths = match LauncherPaths::discover(parse_data_dir()) {
         Ok(paths) => paths,
@@ -1177,22 +1239,61 @@ fn main() -> eframe::Result<()> {
         }
     };
 
-    let (width, height, rgba) = logo_rgba();
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([480.0, 620.0])
-            .with_min_inner_size([460.0, 560.0])
-            .with_icon(egui::IconData {
-                rgba,
-                width,
-                height,
-            }),
-        ..Default::default()
-    };
+    let panic_paths = paths.clone();
+    let prev_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        append_crash_log(&panic_paths, &format!("panic: {info}"));
+        prev_hook(info);
+    }));
 
-    eframe::run_native(
-        "LaunchBear",
-        options,
-        Box::new(move |cc| Ok(Box::new(GuiApp::new(paths, &cc.egui_ctx)))),
-    )
+    let (width, height, rgba) = logo_rgba();
+    let renderers = selected_renderers();
+    let mut errors: Vec<String> = Vec::new();
+    let mut last_err: Option<eframe::Error> = None;
+
+    for (index, renderer) in renderers.iter().copied().enumerate() {
+        let attempt_paths = paths.clone();
+        let attempt_rgba = rgba.clone();
+        let options = eframe::NativeOptions {
+            renderer,
+            run_and_return: true,
+            viewport: egui::ViewportBuilder::default()
+                .with_inner_size([480.0, 620.0])
+                .with_min_inner_size([460.0, 560.0])
+                .with_icon(egui::IconData {
+                    rgba: rgba.clone(),
+                    width,
+                    height,
+                }),
+            ..Default::default()
+        };
+
+        match eframe::run_native(
+            "LaunchBear",
+            options,
+            Box::new(move |cc| {
+                Ok(Box::new(GuiApp::new(
+                    attempt_paths,
+                    (width, height, &attempt_rgba),
+                    &cc.egui_ctx,
+                )))
+            }),
+        ) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                let msg = format!("{renderer:?} renderer failed: {err}");
+                eprintln!("warning: {msg}");
+                errors.push(msg);
+                last_err = Some(err);
+                if index + 1 < renderers.len() {
+                    eprintln!("Retrying with {:?} renderer ...", renderers[index + 1]);
+                }
+            }
+        }
+    }
+
+    let summary = format!("Failed to start LaunchBear:\n{}", errors.join("\n"));
+    append_crash_log(&paths, &summary);
+    eprintln!("error: {summary}");
+    Err(last_err.expect("at least one renderer must be tried"))
 }

@@ -1,17 +1,31 @@
 //! Offline launch: offline UUID, classpath, argument building and process
 //! spawn. This module must never make a network request.
 
-use std::collections::HashMap;
-use std::fs;
+use std::collections::{HashMap, VecDeque};
+use std::fs::{self, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::config::LauncherPaths;
 use crate::error::{LauncherError, Result};
 use crate::manifest::{Platform, VersionDetails};
 
 pub const LAUNCHER_BRAND: &str = "LaunchBear";
+
+/// Versions before 1.6 have no `javaVersion` field; they run on Java 8.
+pub const LEGACY_JAVA_MAJOR: u32 = 8;
+
+const LAUNCH_LOG_TAIL_LINES: usize = 40;
+
+/// Result of running Minecraft with captured output.
+#[derive(Debug, Clone)]
+pub struct LaunchOutcome {
+    pub exit_code: i32,
+    pub log_path: PathBuf,
+    pub tail: String,
+}
 
 /// User-chosen values for one launch.
 #[derive(Debug, Clone)]
@@ -62,6 +76,98 @@ impl LaunchPlan {
             .status()
             .map_err(|err| LauncherError::JavaNotFound(self.java.clone(), err.to_string()))?;
         Ok(status.code().unwrap_or(1))
+    }
+
+    /// Start the game, tee stdout and stderr into `log_path`, and return the
+    /// exit code together with the last lines of output for GUI error display.
+    pub fn run_logged(&self, log_path: &Path) -> Result<LaunchOutcome> {
+        fs::create_dir_all(&self.game_dir)?;
+        if let Some(parent) = log_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let log_file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(log_path)?;
+        let writer = Arc::new(Mutex::new(std::io::BufWriter::new(log_file)));
+        let tail_lines: Arc<Mutex<VecDeque<String>>> = Arc::new(Mutex::new(VecDeque::new()));
+
+        let mut child = self
+            .command()
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|err| LauncherError::JavaNotFound(self.java.clone(), err.to_string()))?;
+
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+
+        let spawn_pump = |stream: Box<dyn std::io::Read + Send>,
+                          prefix: &'static str,
+                          writer: Arc<Mutex<std::io::BufWriter<fs::File>>>,
+                          tail_lines: Arc<Mutex<VecDeque<String>>>| {
+            std::thread::spawn(move || {
+                let reader = BufReader::new(stream);
+                for line in reader.lines() {
+                    let Ok(line) = line else {
+                        break;
+                    };
+                    if let Ok(mut w) = writer.lock() {
+                        let _ = writeln!(w, "{prefix}{line}");
+                    }
+                    let trimmed = line.trim();
+                    if !trimmed.is_empty()
+                        && let Ok(mut tail) = tail_lines.lock()
+                    {
+                        if tail.len() >= LAUNCH_LOG_TAIL_LINES {
+                            tail.pop_front();
+                        }
+                        tail.push_back(format!("{prefix}{line}"));
+                    }
+                }
+            })
+        };
+
+        let mut handles = Vec::new();
+        if let Some(out) = stdout {
+            handles.push(spawn_pump(
+                Box::new(out),
+                "",
+                Arc::clone(&writer),
+                Arc::clone(&tail_lines),
+            ));
+        }
+        if let Some(err) = stderr {
+            handles.push(spawn_pump(
+                Box::new(err),
+                "[stderr] ",
+                Arc::clone(&writer),
+                Arc::clone(&tail_lines),
+            ));
+        }
+
+        let status = child
+            .wait()
+            .map_err(|err| LauncherError::JavaNotFound(self.java.clone(), err.to_string()))?;
+        for handle in handles {
+            let _ = handle.join();
+        }
+        if let Ok(mut w) = writer.lock() {
+            let _ = w.flush();
+        }
+
+        let tail = tail_lines
+            .lock()
+            .map(|lines| lines.iter().cloned().collect::<Vec<_>>().join("\n"))
+            .unwrap_or_default();
+
+        Ok(LaunchOutcome {
+            exit_code: status.code().unwrap_or(1),
+            log_path: log_path.to_path_buf(),
+            tail,
+        })
     }
 
     /// Human-readable form of the command, for `launch --dry-run`.
@@ -223,15 +329,17 @@ pub fn build_plan(
     // The document fixes the initial heap at 512M and sizes the maximum from
     // the profile. Never make the maximum smaller than the initial value.
     let memory_mb = options.ram_mb.max(512);
-    let jvm_args = vec![
+    let mut jvm_args = vec![
         format!("-Xmx{memory_mb}M"),
         "-Xms512M".to_string(),
         format!("-Djava.library.path={}", natives_dir.display()),
         format!("-Dminecraft.launcher.brand={LAUNCHER_BRAND}"),
         format!("-Dminecraft.launcher.version={}", env!("CARGO_PKG_VERSION")),
-        "-cp".to_string(),
-        build_classpath(&classpath),
     ];
+    #[cfg(target_os = "macos")]
+    jvm_args.push("-XstartOnFirstThread".to_string());
+    jvm_args.push("-cp".to_string());
+    jvm_args.push(build_classpath(&classpath));
 
     // Old versions read named files such as `icons/icon_16x16.png`.
     let assets_dir = if wants_virtual_assets(paths, &details.asset_index.id) {
@@ -293,7 +401,13 @@ pub fn build_plan(
         classpath,
         natives_dir,
         game_dir: options.game_dir.clone(),
-        expected_java_major: details.java_version.as_ref().map(|j| j.major_version),
+        expected_java_major: Some(
+            details
+                .java_version
+                .as_ref()
+                .map(|j| j.major_version)
+                .unwrap_or(LEGACY_JAVA_MAJOR),
+        ),
     })
 }
 
@@ -390,20 +504,74 @@ fn java_candidates() -> Vec<PathBuf> {
     {
         candidates.push(PathBuf::from(home).join("bin").join(java_exe()));
     }
-    for root in ["/usr/lib/jvm", "/usr/java", "/opt"] {
-        let Ok(entries) = fs::read_dir(root) else {
-            continue;
-        };
-        let mut dirs: Vec<PathBuf> = entries
-            .filter_map(|entry| entry.ok())
-            .map(|entry| entry.path())
-            .collect();
-        dirs.sort();
-        for dir in dirs {
-            candidates.push(dir.join("bin").join(java_exe()));
-            candidates.push(dir.join("jre").join("bin").join(java_exe()));
+
+    #[cfg(target_os = "windows")]
+    {
+        for env_key in ["ProgramFiles", "ProgramFiles(x86)"] {
+            let Some(base) = std::env::var_os(env_key) else {
+                continue;
+            };
+            let base = PathBuf::from(base);
+            for vendor in [
+                "Java",
+                "Eclipse Adoptium",
+                "Microsoft",
+                "Zulu",
+                "BellSoft",
+                "Amazon Corretto",
+            ] {
+                let root = base.join(vendor);
+                let Ok(entries) = fs::read_dir(&root) else {
+                    continue;
+                };
+                let mut dirs: Vec<PathBuf> = entries
+                    .filter_map(|entry| entry.ok())
+                    .map(|entry| entry.path())
+                    .collect();
+                dirs.sort();
+                for dir in dirs {
+                    candidates.push(dir.join("bin").join(java_exe()));
+                }
+            }
         }
     }
+
+    #[cfg(target_os = "macos")]
+    {
+        for root in ["/Library/Java/JavaVirtualMachines", "/usr/local/opt"] {
+            let Ok(entries) = fs::read_dir(root) else {
+                continue;
+            };
+            let mut dirs: Vec<PathBuf> = entries
+                .filter_map(|entry| entry.ok())
+                .map(|entry| entry.path())
+                .collect();
+            dirs.sort();
+            for dir in dirs {
+                candidates.push(dir.join("Contents").join("Home").join("bin").join(java_exe()));
+                candidates.push(dir.join("bin").join(java_exe()));
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        for root in ["/usr/lib/jvm", "/usr/java", "/opt"] {
+            let Ok(entries) = fs::read_dir(root) else {
+                continue;
+            };
+            let mut dirs: Vec<PathBuf> = entries
+                .filter_map(|entry| entry.ok())
+                .map(|entry| entry.path())
+                .collect();
+            dirs.sort();
+            for dir in dirs {
+                candidates.push(dir.join("bin").join(java_exe()));
+                candidates.push(dir.join("jre").join("bin").join(java_exe()));
+            }
+        }
+    }
+
     candidates
 }
 
@@ -426,7 +594,8 @@ pub fn select_java(configured: &str, required: Option<u32>) -> JavaChoice {
     }
 
     for candidate in java_candidates() {
-        if !candidate.is_file() {
+        let is_bare_name = candidate.components().count() == 1;
+        if !is_bare_name && !candidate.is_file() {
             continue;
         }
         let path = candidate.display().to_string();
@@ -754,6 +923,70 @@ mod tests {
         forget_java_version(&path);
         assert_eq!(java_major_version(&path), Some(21));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_version_without_java_version_defaults_to_java_8() {
+        let dir = temp_dir("legacy-java");
+        let paths = LauncherPaths::new(&dir);
+        prepare_cache(&paths, "1.5.2");
+        let json = r#"{
+            "id": "1.5.2",
+            "mainClass": "net.minecraft.client.Minecraft",
+            "assetIndex": { "id": "legacy", "url": "https://example.invalid/index.json" },
+            "downloads": { "client": { "url": "https://example.invalid/client.jar" } },
+            "libraries": [
+                {
+                    "name": "com.mojang:brigadier:1.3.10",
+                    "downloads": {
+                        "artifact": {
+                            "path": "com/mojang/brigadier/1.3.10/brigadier-1.3.10.jar",
+                            "url": "https://example.invalid/brigadier.jar"
+                        }
+                    }
+                }
+            ]
+        }"#;
+        let details: VersionDetails = serde_json::from_str(json).unwrap();
+        let plan =
+            build_plan(&details, &Platform::new("linux", "x86_64"), &paths, &options()).unwrap();
+        assert_eq!(plan.expected_java_major, Some(LEGACY_JAVA_MAJOR));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_logged_captures_output_and_exit_code() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_dir("run-logged");
+        let script = dir.join("fake-java");
+        fs::write(
+            &script,
+            "#!/bin/sh\necho 'hello out'\necho 'boom err' 1>&2\nexit 42\n",
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let plan = LaunchPlan {
+            java: script.display().to_string(),
+            jvm_args: Vec::new(),
+            main_class: "Main".to_string(),
+            game_args: Vec::new(),
+            classpath: Vec::new(),
+            natives_dir: dir.join("natives"),
+            game_dir: dir.join("game"),
+            expected_java_major: Some(21),
+        };
+        let log_path = dir.join("last-launch.log");
+        let outcome = plan.run_logged(&log_path).unwrap();
+        assert_eq!(outcome.exit_code, 42);
+        assert!(outcome.tail.contains("hello out"));
+        assert!(outcome.tail.contains("[stderr] boom err"));
+        let saved = fs::read_to_string(&log_path).unwrap();
+        assert!(saved.contains("hello out"));
+        assert!(saved.contains("[stderr] boom err"));
         let _ = fs::remove_dir_all(&dir);
     }
 

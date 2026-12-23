@@ -18,13 +18,14 @@ use mc_offline_launcher::config::{LauncherConfig, LauncherPaths};
 use mc_offline_launcher::server::{DEFAULT_SERVER_MOTD, eula_is_accepted};
 use mc_offline_launcher::update::UpdateCheck;
 use mc_offline_launcher::{
-    CachedVersion, DEFAULT_SERVER_NAME, ImportReport, JavaRuntime, LEGACY_JAVA_MAJOR,
-    LaunchOutcome, LaunchRequest, LocalServerConfig, RemoteVersion, RunningServer, ServerKind,
-    ServerSetupReport, ServerSetupRequest, build_launch_plan, build_server_plan, check_latest,
-    choose_java, fetch_paper_versions, find_minecraft_dir, import_minecraft_data, list_cached,
+    CachedVersion, DEFAULT_SERVER_NAME, ImportReport, InstallOutcome, JavaRuntime,
+    LEGACY_JAVA_MAJOR, LaunchOutcome, LaunchRequest, LocalServerConfig, RemoteVersion,
+    RunningServer, ServerKind, ServerSetupReport, ServerSetupRequest, build_launch_plan,
+    build_server_plan, check_latest, choose_java, download_and_install_update,
+    fetch_paper_versions, find_minecraft_dir, import_minecraft_data, list_cached,
     list_java_runtimes, load_server_config, remote_version_list, remove_unused_java,
-    remove_version, save_server_config, setup_server, sync_server_properties, sync_with_progress,
-    update::current_version, write_eula,
+    remove_version, restart_self, save_server_config, setup_server, sync_server_properties,
+    sync_with_progress, update::current_version, write_eula,
 };
 
 /// The logo is compiled into the binary, so the window needs no extra file.
@@ -65,6 +66,12 @@ enum Tab {
 enum ServerSetupEvent {
     Progress(String),
     Done(Result<ServerSetupReport, String>),
+}
+
+/// Messages from the in-app update download/install thread.
+enum UpdateInstallEvent {
+    Progress(String),
+    Done(Result<InstallOutcome, String>),
 }
 
 /// Messages from the install thread.
@@ -118,6 +125,11 @@ struct GuiApp {
     update_result: Option<Result<Option<UpdateCheck>, String>>,
     /// A newer release, when the last check found one.
     update_news: Option<UpdateCheck>,
+    update_install_busy: bool,
+    update_install_status: String,
+    update_install_rx: Option<Receiver<UpdateInstallEvent>>,
+    update_installed: Option<InstallOutcome>,
+    update_install_error: Option<String>,
     /// Saved local server configuration (`servers/local/server.toml`).
     srv_config: Option<LocalServerConfig>,
     srv_kind: ServerKind,
@@ -247,6 +259,11 @@ impl GuiApp {
             update_rx: None,
             update_result: None,
             update_news: None,
+            update_install_busy: false,
+            update_install_status: String::new(),
+            update_install_rx: None,
+            update_installed: None,
+            update_install_error: None,
             srv_config,
             srv_kind,
             srv_version_text,
@@ -616,6 +633,154 @@ impl GuiApp {
         }
         if keep {
             self.update_rx = Some(receiver);
+        }
+    }
+
+    fn can_install_update(&self) -> bool {
+        !self.update_install_busy && self.game.is_none() && self.running_server.is_none()
+    }
+
+    fn start_update_install(&mut self, news: UpdateCheck) {
+        if !self.can_install_update() {
+            return;
+        }
+        self.update_install_busy = true;
+        self.update_install_error = None;
+        self.update_installed = None;
+        self.update_install_status = format!("Downloading LaunchBear v{} ...", news.latest);
+        let paths = self.paths.clone();
+        let (sender, receiver) = channel();
+        std::thread::spawn(move || {
+            let progress = |msg: &str| {
+                let _ = sender.send(UpdateInstallEvent::Progress(msg.to_string()));
+            };
+            let result =
+                download_and_install_update(&paths, &news, true, &progress).map_err(|e| e.to_string());
+            let _ = sender.send(UpdateInstallEvent::Done(result));
+        });
+        self.update_install_rx = Some(receiver);
+    }
+
+    fn poll_update_install(&mut self, ctx: &egui::Context) {
+        let Some(receiver) = self.update_install_rx.take() else {
+            return;
+        };
+        let mut keep = true;
+        loop {
+            match receiver.try_recv() {
+                Ok(UpdateInstallEvent::Progress(message)) => {
+                    self.update_install_status = message;
+                }
+                Ok(UpdateInstallEvent::Done(Ok(outcome))) => {
+                    let close_now = outcome.launched_helper;
+                    self.update_install_status = outcome.message.clone();
+                    self.update_installed = Some(outcome);
+                    self.update_install_error = None;
+                    self.update_install_busy = false;
+                    keep = false;
+                    if close_now {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                    break;
+                }
+                Ok(UpdateInstallEvent::Done(Err(message))) => {
+                    self.update_install_error = Some(message);
+                    self.update_install_status.clear();
+                    self.update_install_busy = false;
+                    keep = false;
+                    break;
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    self.update_install_error =
+                        Some("Update install stopped unexpectedly.".to_string());
+                    self.update_install_busy = false;
+                    keep = false;
+                    break;
+                }
+            }
+        }
+        if keep {
+            self.update_install_rx = Some(receiver);
+        }
+    }
+
+    fn restart_for_update(&mut self, ctx: &egui::Context) {
+        if self.game.is_some() || self.running_server.is_some() {
+            return;
+        }
+        match restart_self() {
+            Ok(()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            Err(err) => self.update_install_error = Some(format!("Could not restart: {err}")),
+        }
+    }
+
+    fn update_actions_ui(&mut self, ui: &mut egui::Ui, news: &UpdateCheck) {
+        let busy_reason = if self.game.is_some() || self.running_server.is_some() {
+            Some("Close Minecraft and stop any local server first.")
+        } else {
+            None
+        };
+        let mut install_clicked = false;
+        let mut restart_clicked = false;
+
+        ui.horizontal_wrapped(|ui| {
+            if let Some(outcome) = &self.update_installed {
+                ui.label(
+                    egui::RichText::new(&outcome.message)
+                        .color(egui::Color32::from_rgb(130, 190, 130)),
+                );
+                if outcome.needs_restart && !outcome.launched_helper {
+                    let button = ui.add_enabled(
+                        busy_reason.is_none(),
+                        egui::Button::new("Restart LaunchBear"),
+                    );
+                    let button = match busy_reason {
+                        Some(reason) => button.on_disabled_hover_text(reason),
+                        None => button,
+                    };
+                    if button.clicked() {
+                        restart_clicked = true;
+                    }
+                }
+            } else if self.update_install_busy {
+                ui.spinner();
+                ui.label(&self.update_install_status);
+            } else {
+                ui.label(
+                    egui::RichText::new(format!("LaunchBear {} is out.", news.latest))
+                        .color(egui::Color32::from_rgb(130, 190, 130)),
+                );
+                let button = ui.add_enabled(
+                    self.can_install_update(),
+                    egui::Button::new("Download & Install"),
+                );
+                let button = match busy_reason {
+                    Some(reason) => button.on_disabled_hover_text(reason),
+                    None => button.on_hover_text(
+                        "Downloads the matching package, verifies SHA256, and installs it.",
+                    ),
+                };
+                if button.clicked() {
+                    install_clicked = true;
+                }
+                ui.hyperlink_to("Open the release page", &news.url);
+            }
+        });
+
+        if let Some(err) = &self.update_install_error {
+            ui.label(
+                egui::RichText::new(err)
+                    .small()
+                    .color(egui::Color32::from_rgb(220, 80, 80)),
+            );
+        }
+
+        if install_clicked {
+            self.start_update_install(news.clone());
+        }
+        if restart_clicked {
+            self.restart_for_update(ui.ctx());
         }
     }
 
@@ -1769,12 +1934,9 @@ impl GuiApp {
         });
 
         ui.add_space(4.0);
-        match &self.update_result {
+        match self.update_result.clone() {
             Some(Ok(Some(news))) => {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(format!("Version {} is out.", news.latest));
-                    ui.hyperlink_to("Open the release page", &news.url);
-                });
+                self.update_actions_ui(ui, &news);
             }
             Some(Ok(None)) => {
                 ui.label(format!("{} is the newest version.", current_version()));
@@ -1843,6 +2005,7 @@ impl eframe::App for GuiApp {
         self.poll_install();
         self.poll_import();
         self.poll_update_check();
+        self.poll_update_install(ctx);
         self.poll_paper_versions();
         self.poll_server_setup();
         self.poll_running_server();
@@ -1851,6 +2014,7 @@ impl eframe::App for GuiApp {
             || self.running_server.is_some()
             || self.srv_setup_busy
             || self.paper_loading
+            || self.update_install_busy
         {
             ctx.request_repaint_after(Duration::from_millis(250));
             if self.game.is_some() {
@@ -1900,14 +2064,8 @@ impl eframe::App for GuiApp {
             ui.separator();
             ui.add_space(6.0);
 
-            if let Some(news) = &self.update_news {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        egui::RichText::new(format!("LaunchBear {} is out.", news.latest))
-                            .color(egui::Color32::from_rgb(130, 190, 130)),
-                    );
-                    ui.hyperlink_to("Open the release page", &news.url);
-                });
+            if let Some(news) = self.update_news.clone() {
+                self.update_actions_ui(ui, &news);
                 ui.add_space(4.0);
             }
 

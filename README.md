@@ -5,11 +5,11 @@
 
   **Offline-first Minecraft: Java Edition launcher in Rust. One download, then the game starts with no account, no network, and no telemetry.**
 
-  [![Version: v1.1.0](https://img.shields.io/badge/Version-v1.1.0-success.svg)](https://github.com/Aureustaur/LaunchBear/releases)
+  [![Version: v1.2.0](https://img.shields.io/badge/Version-v1.2.0-success.svg)](https://github.com/Aureustaur/LaunchBear/releases)
   [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
   [![Platform: Linux | macOS | Windows](https://img.shields.io/badge/Platform-Linux_%7C_macOS_%7C_Windows-orange.svg)](#build)
   [![Stack: Rust | egui](https://img.shields.io/badge/Stack-Rust_%7C_egui-red.svg)](#architecture)
-  [![Tests: 67 passing](https://img.shields.io/badge/Tests-67_passing-brightgreen.svg)](#testing)
+  [![Tests: 71 passing](https://img.shields.io/badge/Tests-71_passing-brightgreen.svg)](#testing)
   [![Local-First: No Account | No Telemetry](https://img.shields.io/badge/Local--First-No_Account_%7C_No_Telemetry-success.svg)](#how-it-stays-offline)
 
   [**Releases**](https://github.com/Aureustaur/LaunchBear/releases) · [**Report Bug**](https://github.com/Aureustaur/LaunchBear/issues) · [**Request Feature**](https://github.com/Aureustaur/LaunchBear/issues)
@@ -62,18 +62,18 @@ The official launcher wants an account and a network connection every time. A LA
 
 ## Install
 
-The release page holds one file for each system. A tag such as `v1.1.0` makes GitHub Actions build them and attach them to the release.
+The release page holds one file for each system. A tag such as `v1.2.0` makes GitHub Actions build them and attach them to the release.
 
 | System | File | Install |
 | :--- | :--- | :--- |
-| Debian, Ubuntu, Mint | `launchbear_1.1.0_amd64.deb` | `sudo apt install ./launchbear_1.1.0_amd64.deb` |
-| Fedora, openSUSE | `launchbear-1.1.0-1.x86_64.rpm` | `sudo dnf install ./launchbear-1.1.0-1.x86_64.rpm` |
-| Arch, CachyOS, Manjaro | `launchbear-1.1.0-1-x86_64.pkg.tar.zst` | `sudo pacman -U ./launchbear-1.1.0-1-x86_64.pkg.tar.zst` |
-| Windows 10 and 11 | `launchbear-1.1.0-windows-x86_64.zip` | Unpack it, then run `mc-offline-gui.exe` |
+| Debian, Ubuntu, Mint | `launchbear_1.2.0_amd64.deb` | `sudo apt install ./launchbear_1.2.0_amd64.deb` |
+| Fedora, openSUSE | `launchbear-1.2.0-1.x86_64.rpm` | `sudo dnf install ./launchbear-1.2.0-1.x86_64.rpm` |
+| Arch, CachyOS, Manjaro | `launchbear-1.2.0-1-x86_64.pkg.tar.zst` | `sudo pacman -U ./launchbear-1.2.0-1-x86_64.pkg.tar.zst` |
+| Windows 10 and 11 | `launchbear-1.2.0-windows-x86_64.zip` | Unpack it, then run `mc-offline-gui.exe` |
 
 Each Linux package puts `mc-offline` and `mc-offline-gui` in `/usr/bin`, a menu entry named **LaunchBear**, the icon and the licence. The Windows zip holds the two `.exe` files, the licence and this README. Windows may warn that the program is unsigned; press **More info**, then **Run anyway**.
 
-**Arch, CachyOS and Manjaro.** Download `launchbear-1.1.0-1-x86_64.pkg.tar.zst` first. Then check the name and the folder:
+**Arch, CachyOS and Manjaro.** Download `launchbear-1.2.0-1-x86_64.pkg.tar.zst` first. Then check the name and the folder:
 
 ```sh
 ls -l ~/Downloads/*launchbear*
@@ -82,7 +82,7 @@ ls -l ~/Downloads/*launchbear*
 Run `pacman -U` on the full path that this line prints:
 
 ```sh
-sudo pacman -U ~/Downloads/launchbear-1.1.0-1-x86_64.pkg.tar.zst
+sudo pacman -U ~/Downloads/launchbear-1.2.0-1-x86_64.pkg.tar.zst
 ```
 
 Do not put `--` after `-U`. pacman answers `invalid option -- '-'`. A wrong folder or a wrong name gives `could not find or read package`.
@@ -113,7 +113,7 @@ The links point at `target/release`, so a new build is used at once.
 To make the packages by hand, after a release build:
 
 ```sh
-sh packaging/make-packages.sh 1.1.0 target/release dist
+sh packaging/make-packages.sh 1.2.0 target/release dist
 ```
 
 This writes the `.deb`, the Arch package and — when `rpmbuild` is installed — the `.rpm` into `dist/`. `PACKAGES=deb` or `PACKAGES=rpm,arch` picks some of them.
@@ -146,6 +146,7 @@ mc-offline server start
 | `remove` | Deletes cached versions; `--partial` drops half downloads. |
 | `config` | Saves default values to `config.toml`. |
 | `server` | Sets up and runs a local Paper or Vanilla server (`setup`, `start`, `versions`, `status`). |
+| `update` | Checks GitHub for a newer release (`--install` downloads, verifies SHA256, and installs it). |
 
 ---
 
@@ -158,7 +159,7 @@ Start LaunchBear with `mc-offline-gui` or from the menu entry.
 - **Server** tab: set up and run a local **Paper** (plugin-ready, via the PaperMC Fill v3 API) or **Vanilla** Minecraft server under `<data-dir>/servers/local/`. Pick a version, port, RAM, MOTD, offline mode, and accept the Minecraft EULA, then download, start/stop, send console commands, or click **Auto-join in Play tab**. Paper's first startup may download Mojang's base jar once; after that the server runs offline.
 - **Import from .minecraft**: copies your player name, `options.txt`, worlds, servers, resource packs, shader packs, `mods/` and `config/`. Existing files stay. Plain Minecraft does not load mods, so the note says they need Fabric or Forge.
 - **Install versions** tab: the Mojang list with dates and installed markers. Installed versions start checked. Uncheck one and press **Remove** to delete it.
-- **Settings** tab: launcher and game settings. The checkbox **Look for a new launcher version when the window opens** turns the GitHub check on and is saved in `config.toml`. **Check now** runs the same check once. When a newer release is out, the window shows its version and a link above the tabs. When the check cannot reach GitHub, the window says so and the game still starts. Under **Game settings**, the checkbox **Disable tutorial mode** writes `tutorialStep:none` to `game/options.txt` before starting Minecraft (saved in `config.toml`) so the in-game tutorial popups stay off.
+- **Settings** tab: launcher and game settings. The checkbox **Look for a new launcher version when the window opens** turns the GitHub check on and is saved in `config.toml`. **Check now** runs the same check once. When a newer release is out, the window shows its version, a **Download & Install** button (SHA256-verified against `SHA256SUMS` or the release digest, using `pkexec` on Linux or a restart-and-replace helper on Windows, followed by **Restart LaunchBear**), and a link to the release page. When the check cannot reach GitHub, the window says so and the game still starts. Under **Game settings**, the checkbox **Disable tutorial mode** writes `tutorialStep:none` to `game/options.txt` before starting Minecraft (saved in `config.toml`) so the in-game tutorial popups stay off.
 
 ---
 

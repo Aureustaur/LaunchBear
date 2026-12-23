@@ -25,7 +25,10 @@ pub use server::{
     ServerSetupReport, ServerSetupRequest, build_server_plan, fetch_paper_versions, list_servers,
     load_server_config, save_server_config, setup_server, sync_server_properties, write_eula,
 };
-pub use update::{UpdateCheck, check_latest};
+pub use update::{
+    DownloadedUpdate, InstallOutcome, PackageManager, ReleaseAsset, UpdateCheck, check_latest,
+    download_and_install_update, download_update, install_downloaded_update, restart_self,
+};
 
 use downloader::{BatchReport, DownloadTask, Downloader};
 use manifest::{

@@ -163,6 +163,11 @@ impl LauncherPaths {
         self.server_dir(name).join("server.toml")
     }
 
+    /// Folder where downloaded launcher updates are stored (`<data-dir>/updates/`).
+    pub fn updates_dir(&self) -> PathBuf {
+        self.data_dir.join("updates")
+    }
+
     /// Path of an asset object: `objects/<first 2 hex>/<sha1>`.
     pub fn asset_object(&self, hash: &str) -> PathBuf {
         let prefix = hash.get(0..2).unwrap_or("00");

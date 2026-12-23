@@ -10,8 +10,9 @@ use mc_offline_launcher::java_runtime::ensure_java_runtime;
 use mc_offline_launcher::launcher::LAUNCHER_BRAND;
 use mc_offline_launcher::{
     CachedVersion, DEFAULT_SERVER_NAME, LaunchRequest, LauncherConfig, ServerKind,
-    ServerSetupRequest, build_launch_plan, build_server_plan, choose_java, fetch_paper_versions,
-    list_cached, load_server_config, remote_version_list, remove_unused_java, remove_version,
+    ServerSetupRequest, build_launch_plan, build_server_plan, check_latest, choose_java,
+    download_update, fetch_paper_versions, install_downloaded_update, list_cached,
+    load_server_config, remote_version_list, remove_unused_java, remove_version,
     server::{DEFAULT_SERVER_MOTD, eula_is_accepted},
     setup_server, sync,
 };
@@ -146,6 +147,17 @@ enum Command {
     Server {
         #[command(subcommand)]
         action: ServerCommand,
+    },
+
+    /// Check for, download, and install a newer LaunchBear release
+    Update {
+        /// Download, verify SHA256, and install using the system package manager
+        #[arg(long)]
+        install: bool,
+
+        /// Download and verify SHA256 without installing
+        #[arg(long)]
+        download_only: bool,
     },
 }
 
@@ -292,6 +304,10 @@ fn run(cli: Cli) -> Result<ExitCode> {
             show,
         ),
         Command::Server { action } => run_server(&paths, action),
+        Command::Update {
+            install,
+            download_only,
+        } => run_update(&paths, install, download_only),
     }
 }
 
@@ -762,6 +778,43 @@ fn run_server(paths: &LauncherPaths, action: ServerCommand) -> Result<ExitCode> 
             Ok(ExitCode::SUCCESS)
         }
     }
+}
+
+fn run_update(paths: &LauncherPaths, install: bool, download_only: bool) -> Result<ExitCode> {
+    let Some(update) = check_latest()? else {
+        println!(
+            "LaunchBear {} is already up to date.",
+            mc_offline_launcher::update::current_version()
+        );
+        return Ok(ExitCode::SUCCESS);
+    };
+    println!("New release available: v{}", update.latest);
+    println!("Release page: {}", update.url);
+
+    if !install && !download_only {
+        println!("Run `mc-offline update --install` to download, verify, and install it.");
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    let progress = |msg: &str| println!("{msg}");
+    let downloaded = download_update(paths, &update, &progress)?;
+    println!(
+        "Verified update saved at {}",
+        downloaded.package_path.display()
+    );
+    if download_only && !install {
+        println!(
+            "Manual install: {}",
+            downloaded
+                .manager
+                .manual_install_command(&downloaded.package_path)
+        );
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    let outcome = install_downloaded_update(&downloaded, false, &progress)?;
+    println!("{}", outcome.message);
+    Ok(ExitCode::SUCCESS)
 }
 
 fn print_config(config: &LauncherConfig) {

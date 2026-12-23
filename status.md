@@ -211,6 +211,13 @@ Fixes startup, packaging, and Minecraft launch issues found after 1.0.0:
 - `needed_java_majors` includes configured local servers so `remove_unused_java` keeps their Java runtime.
 - 67 unit tests (65 passing in the offline sandbox; 2 pre-existing loopback HTTP tests need network access).
 
+### Release v1.2.0
+
+- **In-app update download & install**: **Download & Install** button in both the top update banner and **Settings** tab (plus **Restart LaunchBear** after install). Downloads the platform-matching release asset into `<data-dir>/updates/<version>/` and verifies SHA256 against `SHA256SUMS` or GitHub's asset digest before installing (deletes and aborts on mismatch or missing checksum).
+- **Platform installers**: Linux detects `pacman`, `apt-get`, `dnf`, or `zypper` and elevates with `pkexec` in the GUI (or `sudo` in the CLI), keeping the verified package and printing the manual `sudo` command if cancelled or unavailable. Windows unpacks the verified zip safely, runs a detached `apply-update.cmd` replace-and-relaunch helper after exit. Disabled while Minecraft or a local server is running.
+- **CLI update command**: added `mc-offline update` with `--install` and `--download-only`.
+- 71 unit tests (69 passing in the offline sandbox; 2 pre-existing loopback HTTP tests need network access).
+
 ### Git
 
 `main` is public at <https://github.com/Aureustaur/launchbear>. The review
